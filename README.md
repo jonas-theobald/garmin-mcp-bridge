@@ -322,6 +322,30 @@ exec /absolute/path/to/.venv/bin/python -m garmin_mcp_bridge.server
 
 **Windows** — the same pattern works with a `.cmd` wrapper reading from Credential Manager via `cmdkey`.
 
+## Keeping your own copy
+
+The server itself stores nothing. Garmin may be the only place that holds your stress and Body Battery history, and access ends when the API key expires. `scripts/archive_garmin.py` keeps a copy of the data behind `get_recovery`, one JSON file per day with everything Garmin sends:
+
+```bash
+GARMIN_PERSONAL_API_KEY=your_garmin_key uv run scripts/archive_garmin.py
+```
+
+The first run goes back one year (`--since YYYY-MM-DD` for more), later runs only fetch what is new. Files go to `~/GarminArchive`; choose another folder with `--dir`. They contain **health data in plain text**, so the script refuses to write into a Git repository. Include the folder in your backups.
+
+**Weekly on macOS:** store the key in the Keychain [as described above](#keeping-the-key-out-of-the-config), then:
+
+```bash
+JOB=~/Library/LaunchAgents/garmin-mcp-bridge.archive.plist
+uv run scripts/archive_garmin.py --print-schedule > "$JOB"
+launchctl bootstrap gui/$(id -u) "$JOB"
+launchctl kickstart gui/$(id -u)/garmin-mcp-bridge.archive   # first run now
+cat ~/GarminArchive/archive.log
+```
+
+It runs on Mondays at 9 and shows a notification if something fails, for example an expired key. To remove it: `launchctl bootout gui/$(id -u)/garmin-mcp-bridge.archive` and delete the file.
+
+For your complete history including activity files, request an export from [Garmin's data management page](https://www.garmin.com/account/datamanagement/).
+
 ## Design notes
 
 **Streams are downsampled.** A three hour trail run is over 10,000 samples per stream. The tool returns min, max and mean computed from the raw data, plus a series block-averaged to roughly 200 points. The shape is what informs coaching; every individual sample just burns context.
