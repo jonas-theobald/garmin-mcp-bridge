@@ -9,9 +9,9 @@ paths, types, list lengths, counts and HTTP status codes only. It never contains
 a response value, the API key or the access token. Exceptions are reported by
 class name because their messages can quote request headers.
 
-Skim the output before you share it. Keys that look like dates, ids or free text
-are hidden, but a name used as a key could not be told from a field name. None
-of the endpoints below is known to do that.
+Skim the output before you share it. Keys that look like dates, numbers or free
+text are hidden, but a name or an id made of letters could not be told from a
+field name. None of the endpoints below is known to use one as a key.
 
     --end YYYY-MM-DD   Last day to query. Defaults to yesterday, the most recent
                        complete day. Use another day if the watch was not worn.

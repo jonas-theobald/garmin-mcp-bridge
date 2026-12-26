@@ -303,10 +303,11 @@ The installer writes your API key in plain text into the client config. That is 
 **macOS** — store it in the Keychain:
 
 ```bash
-security add-generic-password -a "$USER" -s intervals-icu -w
+read -rs KEY    # paste the key and press Enter, nothing is shown
+security add-generic-password -U -a "$USER" -s intervals-icu -w "$KEY"; unset KEY
 ```
 
-It asks for the key, which keeps it out of your shell history. For the optional Garmin key, do the same with `-s garmin-personal-api`.
+This keeps the key out of your shell history. Do not let `security` ask for it by leaving out the value: that cuts it off after 128 characters. For the optional Garmin key, do the same with `-s garmin-personal-api`.
 
 Then point `command` at a wrapper script (`chmod +x` it) and drop the `env` block:
 
