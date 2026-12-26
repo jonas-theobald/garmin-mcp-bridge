@@ -5,9 +5,17 @@ on:
     branches: [main]
   push:
     branches: [main]
+  schedule:
+    # Mondays: does the server still work with the newest dependencies?
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   lint:
+    # The ruleset for main requires a check with exactly this name.
     name: Lint
     runs-on: ubuntu-latest
     steps:
@@ -16,3 +24,46 @@ jobs:
       - run: uv sync --group dev
       - run: uv run ruff check .
       - run: uv run pytest
+
+  test:
+    name: Test (${{ matrix.os }}, Python ${{ matrix.python }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, python: "3.10" }
+          - { os: ubuntu-latest, python: "3.13" }
+          - { os: windows-latest, python: "3.12" }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --group dev --python ${{ matrix.python }}
+      - run: uv run pytest
+
+  installers:
+    name: Installer syntax
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: install.ps1 parses in Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          $errors = $null
+          $path = (Resolve-Path scripts/install.ps1).Path
+          [void][System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$errors)
+          $errors | ForEach-Object { Write-Host $_ }
+          exit $errors.Count
+      - name: install.sh parses in bash
+        shell: bash
+        run: bash -n scripts/install.sh
+
+  newest-dependencies:
+    name: Newest dependencies
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --group dev --upgrade
+      - run: uv run --no-sync pytest
