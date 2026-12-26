@@ -325,7 +325,7 @@ exec /absolute/path/to/.venv/bin/python -m garmin_mcp_bridge.server
 
 **Fields are filtered.** A raw activity payload carries 200+ fields, most of them cycling power metrics. The tools return a curated subset. If you need something that is missing, add it to `_ACTIVITY_FIELDS` in `server.py`.
 
-**Missing is not zero.** Garmin leaves out what it did not measure. The recovery tools do the same and never fill a gap with 0, which would distort every average.
+**Missing is not zero.** Garmin leaves out what it did not measure. The recovery tools do the same and never fill a gap with 0, which would distort every average. The one exception is a stress level with 0 minutes, which Garmin also leaves out: it is returned as 0 if the day's other durations add up exactly to its total.
 
 **Long ranges are split.** Garmin limits the days per request and answers longer ranges with an unexplained HTTP 400. `garmin_client.py` splits them, using limits measured with `scripts/probe_garmin.py`. That script prints the structure of the API's responses without any values, so its output can be shared in an issue.
 

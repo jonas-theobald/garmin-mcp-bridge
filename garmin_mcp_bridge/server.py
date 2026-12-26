@@ -83,6 +83,14 @@ _RECOVERY_DAILY_FIELDS = {
     "body_battery_low": (("bodyBattery", "minValue"), None),
     "resting_hr": (("heartRate", "restingValue"), None),
 }
+# The parts of stress.totalDurationInMillis.
+_STRESS_LEVEL_KEYS = (
+    "restDurationInMillis",
+    "lowStressDurationInMillis",
+    "mediumStressDurationInMillis",
+    "highStressDurationInMillis",
+)
+_STRESS_OTHER_KEYS = ("activityDurationInMillis", "uncategorizedDurationInMillis")
 _RECOVERY_HRV_FIELDS = {
     "hrv_last_night_ms": (("lastNightAvg",), None),
     "hrv_weekly_ms": (("weeklyAvg",), None),
@@ -138,6 +146,26 @@ def _extract(record: dict, fields: dict[str, tuple[tuple[str, ...], int | None]]
         if value is not None:
             out[name] = round(value / divisor, 2) if divisor else value
     return out
+
+
+def with_zero_stress(record: dict) -> dict:
+    """Put back the stress levels that Garmin leaves out of a day at 0 minutes.
+
+    Garmin omits a level that was never reached instead of sending 0, which
+    would drop those days from the mean. The durations of a day add up to its
+    total to the millisecond, so if the ones present already do, the absent ones
+    are 0. Otherwise they are unknown and stay missing.
+    """
+    stress = record.get("stress")
+    if not isinstance(stress, dict):
+        return record
+    total = stress.get("totalDurationInMillis")
+    present = sum(stress.get(k) or 0 for k in _STRESS_LEVEL_KEYS + _STRESS_OTHER_KEYS)
+    # A total of 0 means nothing was measured, not a day without stress.
+    if not total or present != total:
+        return record
+    zeros = {k: 0 for k in _STRESS_LEVEL_KEYS if stress.get(k) is None}
+    return record | {"stress": stress | zeros}
 
 
 # ------------------------------------------------------------------ read tools
@@ -377,8 +405,12 @@ def get_recovery(
         newest = newest or default_newest
 
     api = garmin_client()
+
+    def daily_summaries(start: str, end: str) -> list[dict]:
+        return [with_zero_stress(r) for r in api.get_daily_summaries(start, end)]
+
     sources = [
-        ("stress, Body Battery and resting HR", api.get_daily_summaries, _RECOVERY_DAILY_FIELDS),
+        ("stress, Body Battery and resting HR", daily_summaries, _RECOVERY_DAILY_FIELDS),
         ("HRV", api.get_hrv_summaries, _RECOVERY_HRV_FIELDS),
         ("sleep", api.get_sleep_summaries, _RECOVERY_SLEEP_FIELDS),
     ]
