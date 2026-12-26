@@ -104,6 +104,9 @@ _RECOVERY_SLEEP_FIELDS = {
     "sleep_score": (("sleepScores", "overall", "value"), None),
 }
 
+# A week without a single value for a field is worth a warning in get_recovery.
+_SUSPICIOUS_ABSENCE_DAYS = 7
+
 _SLEEP_STAGE_FIELDS = {
     "deep_min": (("deepSleepSeconds",), 60),
     "light_min": (("lightSleepSeconds",), 60),
@@ -169,6 +172,16 @@ def with_zero_stress(record: dict) -> dict:
         return record
     zeros = {k: 0 for k in _STRESS_LEVEL_KEYS if stress.get(k) is None}
     return record | {"stress": stress | zeros}
+
+
+def never_reported(records: list[dict], fields: dict) -> list[str]:
+    """Allowlisted fields that no record contains.
+
+    Missing fields are dropped silently, so a field Garmin renames would vanish
+    without an error. Over enough days its complete absence is suspicious.
+    """
+    seen = {name for record in records for name in _extract(record, fields)}
+    return [name for name in fields if name not in seen]
 
 
 # ------------------------------------------------------------------ read tools
@@ -402,7 +415,8 @@ def get_recovery(
     A field that is absent was not reported by Garmin; it does not mean 0.
     Days without any data are left out. Values for today are still changing,
     and ``means`` includes them. If one of Garmin's endpoints fails, the rest
-    is returned and ``warnings`` names what is missing.
+    is returned and ``warnings`` names what is missing. ``warnings`` also names
+    fields without a single value in a week or more; pass that on to the user.
     """
     if not oldest or not newest:
         default_oldest, default_newest = _default_range(days_back)
@@ -427,6 +441,7 @@ def get_recovery(
     ]
     days: dict[str, dict] = {}
     warnings = []
+    notices = []
     for label, fetch, fields in sources:
         try:
             records = fetch(oldest, newest)
@@ -439,6 +454,12 @@ def get_recovery(
             values = _extract(record, fields)
             if values:
                 days.setdefault(record["calendarDate"], {}).update(values)
+        absent = never_reported(records, fields)
+        if absent and len(records) >= _SUSPICIOUS_ABSENCE_DAYS:
+            notices.append(
+                f"Garmin sent {len(records)} days of {label} but never a value for "
+                f"{', '.join(absent)}. If the Garmin app shows one, the API has changed."
+            )
 
     if len(warnings) == len(sources):
         raise GarminError(" ".join(warnings))
@@ -457,8 +478,8 @@ def get_recovery(
         "means": means,
         "days": rows,
     }
-    if warnings:
-        result["warnings"] = warnings
+    if warnings or notices:
+        result["warnings"] = warnings + notices
     return result
 
 
