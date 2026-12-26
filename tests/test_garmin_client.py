@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import time
+import traceback
 from datetime import date, datetime, timedelta, timezone
 from email.utils import format_datetime
 
@@ -157,6 +158,12 @@ def test_ranges_are_split_at_the_limit(
     ]
 
 
+def test_range_up_to_the_last_possible_date_does_not_overflow(garmin_client_for):
+    fake = FakeGarmin(lambda request: httpx.Response(200, json=[]))
+    assert garmin_client_for(fake).get_sleep_summaries("9999-12-30", "9999-12-31") == []
+    assert len(fake.requests) == 1
+
+
 def test_overlapping_responses_are_merged_without_duplicates(garmin_client_for):
     def data(request: httpx.Request) -> httpx.Response:
         start, _ = _requested_range(request)
@@ -270,3 +277,15 @@ def test_malformed_key_is_not_quoted():
 
 def test_token_expiry_is_read_from_the_exp_claim():
     assert garmin_client._jwt_expiry(fake_token(1000)) == pytest.approx(time.time() + 1000, abs=5)
+
+
+def test_unforeseen_transport_error_does_not_quote_credentials(garmin_client_for):
+    def explode(request: httpx.Request) -> httpx.Response:
+        raise RuntimeError(f"odd header {request.headers['Authorization']}")
+
+    for client in (garmin_client_for(explode), garmin_client_for(FakeGarmin(explode))):
+        with pytest.raises(GarminError, match="RuntimeError") as caught:
+            client.get_sleep("2026-01-01")
+        message = "".join(traceback.format_exception(caught.value))
+        assert FAKE_GARMIN_KEY not in message
+        assert "fake-signature" not in message

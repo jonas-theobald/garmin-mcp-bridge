@@ -19,7 +19,7 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP
 
 from .client import IntervalsClient, summarize_stream
-from .garmin_client import GarminAuthError, GarminError, GarminPersonalClient
+from .garmin_client import GarminAuthError, GarminError, GarminPersonalClient, parse_date
 
 mcp = FastMCP("intervals-icu")
 
@@ -67,6 +67,9 @@ _WELLNESS_FIELDS = [
     "vo2max", "respiration", "spO2",
 ]
 
+
+# get_recovery returns one row per day, and Garmin needs a request per 31 nights.
+_RECOVERY_MAX_DAYS = 366
 
 # Output field -> (path in Garmin's record, divisor). Garmin reports stress
 # durations in milliseconds and sleep in seconds.
@@ -383,6 +386,8 @@ def get_recovery(
         newest: End date YYYY-MM-DD (inclusive). Defaults to today.
         days_back: Used only when explicit dates are omitted.
 
+    A call covers at most 366 days, both ends included.
+
     Fields per day:
         stress_avg, stress_max: Garmin stress level, 0-100.
         stress_rest_min, stress_low_min, stress_medium_min, stress_high_min:
@@ -403,6 +408,12 @@ def get_recovery(
         default_oldest, default_newest = _default_range(days_back)
         oldest = oldest or default_oldest
         newest = newest or default_newest
+
+    if (parse_date(newest) - parse_date(oldest)).days >= _RECOVERY_MAX_DAYS:
+        raise GarminError(
+            f"{oldest} to {newest} is more than {_RECOVERY_MAX_DAYS} days. "
+            "Ask for a shorter range."
+        )
 
     api = garmin_client()
 
