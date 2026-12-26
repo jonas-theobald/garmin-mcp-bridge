@@ -16,7 +16,7 @@ watch ──► Connect ───┤                            │             
              └─── Intervals.icu ◄─────────── planned workouts ◄──────────────┘
 ```
 
-Free, runs locally, no third-party service holding your data. Intervals.icu is free to use (donation-supported).
+The server is free, runs locally and stores nothing. Your data stays with Garmin and Intervals.icu, which keeps its own copy of what you sync, and whatever a tool returns goes to your MCP client. Intervals.icu is free to use (donation-supported).
 
 ## What you get
 
