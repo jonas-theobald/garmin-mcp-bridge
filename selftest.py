@@ -24,6 +24,7 @@ from garmin_mcp_bridge.server import (
     _RECOVERY_DAILY_FIELDS,
     _RECOVERY_HRV_FIELDS,
     _RECOVERY_SLEEP_FIELDS,
+    activity_sync,
     never_reported,
     with_zero_stress,
 )
@@ -41,7 +42,7 @@ def check(name: str, fn):
         results.append((FAIL, name, f"{type(exc).__name__}: {exc}"))
 
 
-def check_garmin(oldest: str, newest: str) -> None:
+def check_garmin(intervals: IntervalsClient, oldest: str, newest: str) -> None:
     if not os.environ.get("GARMIN_PERSONAL_API_KEY", "").strip():
         results.append((SKIP, "garmin personal api", "optional, GARMIN_PERSONAL_API_KEY not set"))
         return
@@ -72,15 +73,26 @@ def check_garmin(oldest: str, newest: str) -> None:
         stages = sum(1 for k in ("deep", "light", "rem") if night.get(f"{k}SleepSeconds"))
         return f"{stages} of 3 sleep stages, score {'yes' if night.get('sleepScores') else 'no'}"
 
+    def _sync():
+        garmin["sync"] = sync = activity_sync(intervals, garmin["api"])
+        return (
+            f"{sync['garmin_activities']} activities in {sync['days']}d, "
+            f"{sync['missing_count']} missing in Intervals.icu"
+        )
+
     check("garmin key + daily summaries", _summaries)
     if results[-1][0] == FAIL:
-        for name in ("garmin hrv", "garmin sleep", "garmin sleep detail"):
+        for name in ("garmin hrv", "garmin sleep", "garmin sleep detail", "activity sync"):
             results.append((SKIP, name, "daily summaries failed"))
         return
     check("garmin hrv", _hrv)
     check("garmin sleep", _sleep)
     if "nights" in garmin:
         check("garmin sleep detail", _sleep_detail)
+    check("activity sync", _sync)
+    if garmin.get("sync", {}).get("missing_count"):
+        # The code works; the account's connection needs attention.
+        results[-1] = (WARN, *results[-1][1:])
 
     # Dropped silently at runtime, so this is where a renamed field shows up.
     sources = {
@@ -172,7 +184,7 @@ def main() -> int:
     check("activity streams", _streams)
     check("wellness (HRV/sleep/RHR)", _wellness)
     check("calendar events", _events)
-    check_garmin(month_ago, today_str)
+    check_garmin(api, month_ago, today_str)
 
     if write_mode:
         def _write():

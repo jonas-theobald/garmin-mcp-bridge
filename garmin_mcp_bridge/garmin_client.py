@@ -2,8 +2,8 @@
 Transport-agnostic client for the Garmin Connect Personal API.
 
 Garmin's official, read-only API for individuals. It supplies the recovery data
-that Intervals.icu does not carry. Like client.py, this module contains no
-MCP-specific code.
+that Intervals.icu does not carry, and the activity list to check its sync against.
+Like client.py, this module contains no MCP-specific code.
 
 API reference:
   https://developer.garmin.com/gc-developer-program/personal/swagger-docs/
@@ -45,6 +45,10 @@ SLEEP_SUMMARIES_MAX_DAYS = 31
 # to come back complete.
 DAILY_SUMMARIES_MAX_DAYS = 180
 HRV_SUMMARIES_MAX_DAYS = 180
+
+# Garmin documents a default of 99 per page but no maximum. A page cut down to a
+# hidden maximum would look like the last one, so stay well below the default.
+ACTIVITIES_PAGE_SIZE = 50
 
 TOKEN_RENEWAL_WINDOW_SECONDS = 60 * 60
 MAX_RETRY_AFTER_SECONDS = 30
@@ -255,6 +259,24 @@ class GarminPersonalClient:
         return self._get(
             "/sleep-service/sleep/dailySleep", {"date": parse_date(day).isoformat()}
         ) or {}
+
+    def list_activities(self, oldest: str, newest: str) -> list[dict]:
+        """Activity summaries by local start date (YYYY-MM-DD, inclusive), newest first."""
+        dates = {
+            "startDate": parse_date(oldest).isoformat(),
+            "endDate": parse_date(newest).isoformat(),
+        }
+        by_id: dict[int, dict] = {}
+        while True:
+            known = len(by_id)
+            page = self._get(
+                "/activitylist-service/activities/search/activities",
+                dates | {"start": str(known), "limit": str(ACTIVITIES_PAGE_SIZE)},
+            ) or []
+            by_id.update((row["activityId"], row) for row in page)
+            # A full page without anything new would otherwise repeat forever.
+            if len(page) < ACTIVITIES_PAGE_SIZE or len(by_id) == known:
+                return list(by_id.values())
 
     def close(self) -> None:
         self._http.close()
