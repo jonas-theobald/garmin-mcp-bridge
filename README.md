@@ -178,11 +178,11 @@ INTERVALS_API_KEY=your_key uv run selftest.py --write
 
 ```
 PASS  auth + athlete profile              athlete i123456 (Your Name)
-PASS  sport settings / zones              LTHR=172 maxHR=190 zones=7
-PASS  list activities (30d)               15 activities, newest: TrailRun 2026-07-18T06:59:59
-PASS  activity detail + intervals         Race — 49 intervals
-PASS  activity streams                    streams: {'heartrate': 37292, 'altitude': 37292}
-PASS  wellness (HRV/sleep/RHR)            31 days, 27 with HRV
+PASS  sport settings / zones              LTHR=165 maxHR=185 zones=7
+PASS  list activities (30d)               12 activities, newest: Run 2026-01-15T07:30:00
+PASS  activity detail + intervals         Easy run — 5 intervals
+PASS  activity streams                    streams: {'heartrate': 3600, 'altitude': 3600}
+PASS  wellness (HRV/sleep/RHR)            31 days, 30 with HRV
 PASS  calendar events                     0 planned events in next 30d
 SKIP  garmin personal api                 optional, GARMIN_PERSONAL_API_KEY not set
 PASS  create + delete planned workout     created+deleted, 3 steps parsed
@@ -282,7 +282,7 @@ If you get `false`, open the workout in the Intervals.icu web app and save it �
 
 ## Keeping the key out of the config
 
-The installer writes your API key in plain text into the client config. That is normal for MCP servers, but if you would rather not:
+The installer writes your API key in plain text into the client config. That is normal for MCP servers, but if you would rather not, use one of the ways below. Afterwards delete `claude_desktop_config.json.bak` next to the config: the installer keeps the previous version there, including the keys in it.
 
 **`.env` file** (all platforms) — one place for the client, the selftest and the scripts. Still plain text, but ignored by Git and separate from the config. Create it as shown under [Manual install](#manual-install), run `chmod 600 .env`, and let uv load it:
 
@@ -298,15 +298,15 @@ The installer writes your API key in plain text into the client config. That is 
 }
 ```
 
-`which uv` prints the first path. Running the installer again leaves such an entry alone.
+`which uv` prints the first path. Running the installer again leaves such an entry alone. In general it only touches an entry that visibly starts this server, and stops if something else is registered as `garmin`.
 
 **macOS** — store it in the Keychain:
 
 ```bash
-security add-generic-password -a "$USER" -s intervals-icu -w "your_key"
+security add-generic-password -a "$USER" -s intervals-icu -w
 ```
 
-For the optional Garmin key, do the same with `-s garmin-personal-api`.
+It asks for the key, which keeps it out of your shell history. For the optional Garmin key, do the same with `-s garmin-personal-api`.
 
 Then point `command` at a wrapper script (`chmod +x` it) and drop the `env` block:
 
@@ -327,7 +327,7 @@ exec /absolute/path/to/.venv/bin/python -m garmin_mcp_bridge.server
 
 **Missing is not zero.** Garmin leaves out what it did not measure. The recovery tools do the same and never fill a gap with 0, which would distort every average. The one exception is a stress level with 0 minutes, which Garmin also leaves out: it is returned as 0 if the day's other durations add up exactly to its total.
 
-**Long ranges are split.** Garmin limits the days per request and answers longer ranges with an unexplained HTTP 400. `garmin_client.py` splits them, using limits measured with `scripts/probe_garmin.py`. That script prints the structure of the API's responses without any values, so its output can be shared in an issue.
+**Long ranges are split.** Garmin limits the days per request and answers longer ranges with an unexplained HTTP 400. `garmin_client.py` splits them, using limits measured with `scripts/probe_garmin.py`. That script prints field names, types and counts instead of values, so its output can be shared in an issue after a quick look.
 
 **Transport is separate from logic.** `client.py` and `garmin_client.py` have no MCP dependency. Moving this to an HTTP/SSE server — say, on a Raspberry Pi so a webhook can react to every upload — means replacing `server.py` only.
 

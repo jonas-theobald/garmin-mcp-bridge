@@ -2,12 +2,16 @@
 """
 Probe the Garmin Connect Personal API and print the shape of its responses.
 
-    GARMIN_PERSONAL_API_KEY=... uv run scripts/probe_garmin.py
+    uv run --env-file .env scripts/probe_garmin.py
 
 The output is meant to be pasted into an issue or a chat, so it contains key
-paths, types, list lengths and HTTP status codes only. It never contains a
-response value, the API key or the access token. Exceptions are reported by
+paths, types, list lengths, counts and HTTP status codes only. It never contains
+a response value, the API key or the access token. Exceptions are reported by
 class name because their messages can quote request headers.
+
+Skim the output before you share it. Keys that look like dates, ids or free text
+are hidden, but a name used as a key could not be told from a field name. None
+of the endpoints below is known to do that.
 
     --end YYYY-MM-DD   Last day to query. Defaults to yesterday, the most recent
                        complete day. Use another day if the watch was not worn.
