@@ -52,7 +52,7 @@ class IntervalsClient:
     def __init__(
         self,
         api_key: str | None = None,
-        athlete_id: str = "0",
+        athlete_id: str | None = None,
         timeout: float = 30.0,
         transport: httpx.BaseTransport | None = None,
     ):
@@ -62,7 +62,8 @@ class IntervalsClient:
                 "No API key. Set INTERVALS_API_KEY (Intervals.icu > Settings > "
                 "Developer Settings)."
             )
-        self.athlete_id = athlete_id or os.environ.get("INTERVALS_ATHLETE_ID", "0")
+        # "or" rather than a default, so an empty variable also means the key owner.
+        self.athlete_id = athlete_id or os.environ.get("INTERVALS_ATHLETE_ID") or "0"
         self.rate_limit = RateLimit()
         self._http = httpx.Client(
             base_url=BASE_URL,
