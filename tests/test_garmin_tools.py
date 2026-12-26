@@ -198,6 +198,24 @@ def test_day_without_any_stress_measurement_gets_no_zeros(install_garmin_client)
     assert result["days"] == [{"date": "2026-01-01", "resting_hr": 50}]
 
 
+@pytest.mark.parametrize(
+    "arguments",
+    [("2000-01-01", "2026-01-01"), ("2024-12-31", "2026-01-01"), (None, None, 366)],
+    ids=["decades", "one day too many", "days_back"],
+)
+def test_recovery_refuses_ranges_beyond_a_year(install_garmin_client, arguments):
+    fake = FakeGarmin(garmin_data())
+    install_garmin_client(fake)
+    with pytest.raises(GarminError, match="366 days"):
+        server.get_recovery(*arguments)
+    assert not fake.requests
+
+
+def test_recovery_accepts_a_whole_year(install_garmin_client):
+    install_garmin_client(FakeGarmin(garmin_data()))
+    assert server.get_recovery("2025-01-01", "2026-01-01")["count"] == 2
+
+
 def test_one_failing_endpoint_becomes_a_warning(install_garmin_client):
     install_garmin_client(FakeGarmin(garmin_data(hrv=httpx.Response(500))))
     result = server.get_recovery("2026-01-01", "2026-01-03")

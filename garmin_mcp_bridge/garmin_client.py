@@ -106,7 +106,9 @@ class GarminPersonalClient:
     def _send(self, method: str, path: str, *, retries: int = 1, **kwargs: Any) -> httpx.Response:
         try:
             response = self._http.request(method, path, **kwargs)
-        except httpx.RequestError as exc:
+        except Exception as exc:
+            # Not only httpx.RequestError: whatever is raised while a request with
+            # credentials is under way could quote them.
             raise GarminError(
                 f"Network error calling Garmin {path}: {type(exc).__name__}"
             ) from None
@@ -186,13 +188,14 @@ class GarminPersonalClient:
         rows_key: str | None = None,
     ) -> list[dict]:
         """Fetch a range in chunks and return one record per calendar date."""
-        start, end = _parse_date(oldest), _parse_date(newest)
+        start, end = parse_date(oldest), parse_date(newest)
         if start > end:
             raise GarminError(f"The start date {oldest} is after the end date {newest}.")
 
         by_date: dict[str, dict] = {}
-        while start <= end:
-            chunk_end = min(start + timedelta(days=max_days - 1), end)
+        while True:
+            # Capped before adding, because the calendar ends at 9999-12-31.
+            chunk_end = start + timedelta(days=min(max_days - 1, (end - start).days))
             payload = fetch(start.isoformat(), chunk_end.isoformat())
             if rows_key and isinstance(payload, dict):
                 payload = payload.get(rows_key)
@@ -201,6 +204,8 @@ class GarminPersonalClient:
                 # measurements are all null. It carries nothing to merge.
                 if row.get("calendarDate"):
                     by_date[row["calendarDate"]] = row
+            if chunk_end == end:
+                break
             start = chunk_end + timedelta(days=1)
         return [by_date[day] for day in sorted(by_date)]
 
@@ -248,7 +253,7 @@ class GarminPersonalClient:
     def get_sleep(self, day: str) -> dict:
         """One night in detail. All measurements are null if none was recorded."""
         return self._get(
-            "/sleep-service/sleep/dailySleep", {"date": _parse_date(day).isoformat()}
+            "/sleep-service/sleep/dailySleep", {"date": parse_date(day).isoformat()}
         ) or {}
 
     def close(self) -> None:
@@ -258,7 +263,7 @@ class GarminPersonalClient:
 # --------------------------------------------------------------------- helpers
 
 
-def _parse_date(value: str) -> date:
+def parse_date(value: str) -> date:
     try:
         return date.fromisoformat(value)
     except ValueError:
