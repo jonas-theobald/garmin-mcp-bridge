@@ -1,7 +1,7 @@
 [project]
 name = "garmin-mcp-bridge"
-version = "0.1.0"
-description = "MCP server exposing Garmin training data to Claude and other MCP clients via Intervals.icu"
+version = "0.2.0"
+description = "MCP server exposing Garmin training data to Claude and other MCP clients via Intervals.icu and Garmin's Personal API"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
