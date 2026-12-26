@@ -5,7 +5,7 @@ Bring your Garmin training data into Claude — and push structured workouts bac
 It combines two documented APIs:
 
 - **[Intervals.icu](https://intervals.icu)** (required) syncs with Garmin Connect in both directions. It supplies activities, streams, zones and CTL/ATL, and it is the only way to write workouts.
-- **[Garmin's Personal API](https://developer.garmin.com/gc-developer-program/personal/personal-api)** (optional) has been open to individuals since October 2026. It is read-only and supplies what Intervals.icu does not carry: stress score, Body Battery and sleep stages.
+- **[Garmin's Personal API](https://developer.garmin.com/gc-developer-program/personal/personal-api)** (optional) has been open to individuals since October 2026. It is read-only and supplies what Intervals.icu does not provide out of the box: stress score, Body Battery and sleep stages.
 
 ```
                      ┌──► Intervals.icu ──────────┐
