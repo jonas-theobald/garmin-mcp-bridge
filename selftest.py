@@ -20,8 +20,15 @@ from datetime import date, timedelta
 
 from garmin_mcp_bridge.client import IntervalsClient, IntervalsError
 from garmin_mcp_bridge.garmin_client import GarminError, GarminPersonalClient
+from garmin_mcp_bridge.server import (
+    _RECOVERY_DAILY_FIELDS,
+    _RECOVERY_HRV_FIELDS,
+    _RECOVERY_SLEEP_FIELDS,
+    never_reported,
+    with_zero_stress,
+)
 
-PASS, FAIL, SKIP = "PASS", "FAIL", "SKIP"
+PASS, WARN, FAIL, SKIP = "PASS", "WARN", "FAIL", "SKIP"
 results: list[tuple[str, str, str]] = []
 
 
@@ -43,16 +50,18 @@ def check_garmin(oldest: str, newest: str) -> None:
 
     def _summaries():
         garmin["api"] = GarminPersonalClient()
-        rows = garmin["api"].get_daily_summaries(oldest, newest)
+        rows = [with_zero_stress(r) for r in garmin["api"].get_daily_summaries(oldest, newest)]
+        garmin["daily"] = rows
         stress = sum(1 for r in rows if (r.get("stress") or {}).get("avgLevel") is not None)
         battery = sum(1 for r in rows if (r.get("bodyBattery") or {}).get("maxValue") is not None)
         return f"{len(rows)} days, {stress} with stress, {battery} with Body Battery"
 
     def _hrv():
-        return f"{len(garmin['api'].get_hrv_summaries(oldest, newest))} nights"
+        garmin["hrv"] = garmin["api"].get_hrv_summaries(oldest, newest)
+        return f"{len(garmin['hrv'])} nights"
 
     def _sleep():
-        rows = garmin["api"].get_sleep_summaries(oldest, newest)
+        rows = garmin["sleep"] = garmin["api"].get_sleep_summaries(oldest, newest)
         garmin["nights"] = [r["calendarDate"] for r in rows if r.get("sleepTimeSeconds")]
         return f"{len(garmin['nights'])} nights"
 
@@ -72,6 +81,21 @@ def check_garmin(oldest: str, newest: str) -> None:
     check("garmin sleep", _sleep)
     if "nights" in garmin:
         check("garmin sleep detail", _sleep_detail)
+
+    # Dropped silently at runtime, so this is where a renamed field shows up.
+    sources = {
+        "daily": _RECOVERY_DAILY_FIELDS,
+        "hrv": _RECOVERY_HRV_FIELDS,
+        "sleep": _RECOVERY_SLEEP_FIELDS,
+    }
+    absent = [
+        name
+        for source, fields in sources.items()
+        if source in garmin
+        for name in never_reported(garmin[source], fields)
+    ]
+    detail = f"never a value in 30d: {', '.join(absent)}" if absent else "all fields seen"
+    results.append((WARN if absent else PASS, "garmin field names", detail))
     garmin["api"].close()
 
 
@@ -185,7 +209,9 @@ def main() -> int:
     failed = sum(1 for s, _, _ in results if s == FAIL)
     skipped = sum(1 for s, _, _ in results if s == SKIP)
     api.close()
-    print(f"{len(results) - failed - skipped} passed, {failed} failed")
+    warned = sum(1 for s, _, _ in results if s == WARN)
+    passed = len(results) - failed - skipped - warned
+    print(f"{passed} passed, {failed} failed" + (f", {warned} to check" if warned else ""))
     return 1 if failed else 0
 
 

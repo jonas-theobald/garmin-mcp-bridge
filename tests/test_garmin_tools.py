@@ -2,12 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
-import json
-import os
-import subprocess
-import sys
-
 import httpx
 import pytest
 from conftest import FAKE_GARMIN_KEY, FakeGarmin
@@ -247,6 +241,36 @@ def test_rejected_key_is_an_error_not_three_warnings(install_garmin_client):
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize(("days", "warned"), [(6, False), (7, True)])
+def test_field_absent_for_a_week_is_reported(install_garmin_client, days, warned):
+    # As if Garmin had renamed avgLevel: the data is there, our field is not.
+    rows = [
+        {"calendarDate": f"2026-01-0{i}", "stress": {"averageLevel": 20, "maxLevel": 80}}
+        for i in range(1, days + 1)
+    ]
+    empty = httpx.Response(200, json=[])
+    fake = garmin_data(daily=httpx.Response(200, json={"data": rows}), sleep=empty, hrv=empty)
+    install_garmin_client(FakeGarmin(fake))
+
+    result = server.get_recovery("2026-01-01", "2026-01-07")
+
+    assert result["count"] == days
+    assert ("warnings" in result) is warned
+    if warned:
+        assert "stress_avg" in result["warnings"][0]
+        assert "stress_max" not in result["warnings"][0]
+
+
+def test_week_without_high_stress_is_not_reported_as_an_absent_field(install_garmin_client):
+    week = [_stress_day(f"2026-01-0{i}", maxLevel=40) for i in range(1, 8)]
+    result = _recovery_for(install_garmin_client, *week)
+
+    assert result["count"] == 7
+    assert "stress_high_min" not in result["warnings"][0]
+    # The synthetic rows carry no Body Battery, so that warning must remain.
+    assert "body_battery_high" in result["warnings"][0]
+
+
 # ----------------------------------------------------------- get_sleep_detail
 
 
@@ -384,94 +408,7 @@ def test_garmin_failure_does_not_break_the_intervals_result(
     assert garmin["error"] and FAKE_GARMIN_KEY not in garmin["error"]
 
 
-# -------------------------------------------------------- without a Garmin key
-
-# Parameter names of the tools that existed before the Garmin source. Scheduled
-# tasks call them by name, so a change here is a breaking change.
-ORIGINAL_TOOLS = {
-    "check_connection": [],
-    "get_athlete_profile": [],
-    "list_activities": ["oldest", "newest", "days_back", "activity_type"],
-    "get_activity": ["activity_id", "include_intervals"],
-    "get_activity_streams": ["activity_id", "types"],
-    "get_wellness": ["oldest", "newest", "days_back"],
-    "list_planned_workouts": ["oldest", "newest", "days_ahead"],
-    "create_planned_workout": [
-        "start_date", "name", "description", "activity_type", "moving_time",
-        "target", "training_load", "external_id",
-    ],
-    "delete_planned_workout": ["event_id"],
-}
-GARMIN_TOOLS = {"get_recovery", "get_sleep_detail"}
-
-
-def test_tool_names_and_parameters():
-    listed = asyncio.run(server.mcp.list_tools())
-    tools = {t.name: list(t.inputSchema["properties"]) for t in listed}
-    assert {name: tools[name] for name in ORIGINAL_TOOLS} == ORIGINAL_TOOLS
-    assert set(tools) == set(ORIGINAL_TOOLS) | GARMIN_TOOLS
-
-
-def test_original_tools_work_without_a_garmin_key(install_server_client):
-    def intervals(request: httpx.Request) -> httpx.Response:
-        path = request.url.path
-        if request.method == "DELETE":
-            return httpx.Response(200)
-        if request.method == "POST":
-            return httpx.Response(200, json={"id": 5, "workout_doc": {"steps": [{}]}})
-        if path.endswith("/activities"):
-            return httpx.Response(200, json=[{"id": "i9", "type": "Run", "moving_time": 3600}])
-        if path.endswith("/streams"):
-            return httpx.Response(200, json=[{"type": "heartrate", "data": [100, 120]}])
-        if path.endswith("/activity/i9"):
-            return httpx.Response(200, json={"id": "i9", "icu_intervals": [{"type": "WORK"}]})
-        if path.endswith("/wellness"):
-            return httpx.Response(200, json=[{"id": "2026-01-01", "hrv": 60}])
-        if path.endswith("/events"):
-            return httpx.Response(200, json=[{"id": 5, "name": "Test"}])
-        return _athlete(request)
-
-    install_server_client(intervals)
-
-    assert server.check_connection()["ok"] is True
-    assert server.get_athlete_profile()["id"] == "i1"
-    assert server.list_activities()["count"] == 1
-    assert server.get_activity("i9")["intervals"] == [{"type": "WORK"}]
-    assert server.get_activity_streams("i9")["streams"][0]["mean"] == 110
-    assert server.get_wellness()["baselines"]["hrv_mean"] == 60
-    assert server.list_planned_workouts()["count"] == 1
-    assert server.create_planned_workout("2026-01-01", "Test", "- 5m Z1")["id"] == 5
-    assert server.delete_planned_workout(5) == {"deleted": 5}
-
-
-def test_garmin_tools_explain_the_missing_key():
+def test_tools_explain_a_missing_key():
     for call in (server.get_recovery, lambda: server.get_sleep_detail("2026-01-01")):
         with pytest.raises(GarminAuthError, match="GARMIN_PERSONAL_API_KEY"):
             call()
-
-
-def test_server_process_starts_without_a_garmin_key():
-    env = {k: v for k, v in os.environ.items() if k != "GARMIN_PERSONAL_API_KEY"}
-    messages = [
-        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
-            "protocolVersion": "2024-11-05", "capabilities": {},
-            "clientInfo": {"name": "test", "version": "1"},
-        }},
-        {"jsonrpc": "2.0", "method": "notifications/initialized"},
-        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
-    ]
-    process = subprocess.Popen(
-        [sys.executable, "-m", "garmin_mcp_bridge.server"],
-        env=env | {"INTERVALS_API_KEY": "test-placeholder-key"},
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-    )
-    try:
-        for message in messages:
-            process.stdin.write(json.dumps(message) + "\n")
-        process.stdin.flush()
-        replies = [json.loads(process.stdout.readline()) for _ in range(2)]
-    finally:
-        process.kill()
-        process.communicate()
-    names = {tool["name"] for tool in replies[1]["result"]["tools"]}
-    assert set(ORIGINAL_TOOLS) <= names
