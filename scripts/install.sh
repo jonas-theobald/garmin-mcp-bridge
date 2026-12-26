@@ -26,7 +26,7 @@ echo
 
 # --- 1. uv -------------------------------------------------------------------
 
-bold "1/5  Checking for uv"
+bold "1/6  Checking for uv"
 if ! command -v uv >/dev/null 2>&1; then
     warn "uv not found"
     read -r -p "  Install uv now via the official installer? [y/N] " reply
@@ -45,7 +45,7 @@ ok "uv $(uv --version | awk '{print $2}')"
 
 # --- 2. environment ----------------------------------------------------------
 
-bold "2/5  Building the environment"
+bold "2/6  Building the environment"
 (cd "$REPO_DIR" && uv sync --quiet)
 PYTHON_BIN="$REPO_DIR/.venv/bin/python"
 [[ -x "$PYTHON_BIN" ]] || die "Expected interpreter missing at $PYTHON_BIN"
@@ -53,7 +53,7 @@ ok "$PYTHON_BIN"
 
 # --- 3. API key --------------------------------------------------------------
 
-bold "3/5  Intervals.icu API key"
+bold "3/6  Intervals.icu API key"
 echo "  Get it at https://intervals.icu/settings — bottom of the page, 'Developer Settings'."
 API_KEY="${INTERVALS_API_KEY:-}"
 if [[ -z "$API_KEY" ]]; then
@@ -62,10 +62,23 @@ if [[ -z "$API_KEY" ]]; then
 fi
 [[ -n "$API_KEY" ]] || die "No API key given."
 
-# --- 4. verify ---------------------------------------------------------------
+# --- 4. Garmin key (optional) ------------------------------------------------
 
-bold "4/5  Verifying against the live API"
-if ! INTERVALS_API_KEY="$API_KEY" "$PYTHON_BIN" "$REPO_DIR/selftest.py"; then
+bold "4/6  Garmin Personal API key (optional)"
+echo "  Adds stress, Body Battery and sleep stages. Everything else works without it."
+echo "  Create one at https://connect.garmin.com/app/settings/personalApiToken"
+GARMIN_KEY="${GARMIN_PERSONAL_API_KEY:-}"
+if [[ -z "$GARMIN_KEY" ]]; then
+    read -r -s -p "  Paste your Garmin key, or press Enter to skip: " GARMIN_KEY
+    echo
+fi
+[[ -n "$GARMIN_KEY" ]] || ok "skipped, a key registered earlier is kept"
+
+# --- 5. verify ---------------------------------------------------------------
+
+bold "5/6  Verifying against the live API"
+if ! INTERVALS_API_KEY="$API_KEY" GARMIN_PERSONAL_API_KEY="$GARMIN_KEY" \
+    "$PYTHON_BIN" "$REPO_DIR/selftest.py"; then
     echo
     warn "Selftest reported failures."
     warn "If activities are missing, run the Garmin backfill: Intervals.icu >"
@@ -74,13 +87,13 @@ if ! INTERVALS_API_KEY="$API_KEY" "$PYTHON_BIN" "$REPO_DIR/selftest.py"; then
     [[ "$reply" =~ ^[Yy]$ ]] || die "Aborted."
 fi
 
-# --- 5. register -------------------------------------------------------------
+# --- 6. register -------------------------------------------------------------
 
-bold "5/5  Registering with $CLIENT_NAME"
+bold "6/6  Registering with $CLIENT_NAME"
 mkdir -p "$(dirname "$CONFIG_PATH")"
 [[ -f "$CONFIG_PATH" ]] || echo '{}' > "$CONFIG_PATH"
 
-CONFIG_PATH="$CONFIG_PATH" PYTHON_BIN="$PYTHON_BIN" API_KEY="$API_KEY" \
+CONFIG_PATH="$CONFIG_PATH" PYTHON_BIN="$PYTHON_BIN" API_KEY="$API_KEY" GARMIN_KEY="$GARMIN_KEY" \
 "$PYTHON_BIN" - <<'PY'
 import json, os, shutil, sys
 
@@ -97,11 +110,27 @@ if not isinstance(config, dict):
 backup = path + ".bak"
 shutil.copy(path, backup)
 
-config.setdefault("mcpServers", {})["garmin"] = {
-    "command": os.environ["PYTHON_BIN"],
-    "args": ["-m", "garmin_mcp_bridge.server"],
-    "env": {"INTERVALS_API_KEY": os.environ["API_KEY"]},
-}
+# Merge instead of replace, so a re-run keeps settings made by hand and a
+# Garmin key entered earlier. install.sh and install.ps1 share this block;
+# tests/test_installers.py checks that both behave the same.
+servers = config.setdefault("mcpServers", {})
+entry = servers.setdefault("garmin", {})
+keys = {"INTERVALS_API_KEY": os.environ["API_KEY"]}
+if os.environ.get("GARMIN_KEY"):
+    keys["GARMIN_PERSONAL_API_KEY"] = os.environ["GARMIN_KEY"]
+
+args = ["-m", "garmin_mcp_bridge.server"]
+custom_launcher = "command" in entry and entry.get("args") != args
+if not custom_launcher:
+    entry["command"] = os.environ["PYTHON_BIN"]
+    entry["args"] = args
+if custom_launcher and "env" not in entry:
+    # Most likely a wrapper that reads the keys from a secret store. Writing
+    # them here in plain text would defeat its purpose.
+    print("  warn  custom launch command kept, no keys written. It has to provide:")
+    print(f"        {', '.join(keys)}")
+else:
+    entry.setdefault("env", {}).update(keys)
 
 with open(path, "w", encoding="utf-8") as fh:
     json.dump(config, fh, indent=2, ensure_ascii=False)
@@ -115,6 +144,6 @@ bold "Done."
 echo "  Quit $CLIENT_NAME completely (Cmd+Q, not just the window) and start it again."
 echo "  Then ask it: \"Call check_connection.\""
 echo
-echo "  Your API key is stored in plain text in:"
+echo "  API keys in this file are stored in plain text:"
 echo "    $CONFIG_PATH"
 echo "  See the README section 'Keeping the key out of the config' for an alternative."

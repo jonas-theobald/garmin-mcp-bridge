@@ -27,7 +27,7 @@ Write-Host ''
 
 # --- 1. uv -------------------------------------------------------------------
 
-Write-Head '1/5  Checking for uv'
+Write-Head '1/6  Checking for uv'
 if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
     Write-Warn 'uv not found'
     $reply = Read-Host '  Install uv now via the official installer? [y/N]'
@@ -46,7 +46,7 @@ Write-Ok "uv $((uv --version) -split ' ' | Select-Object -Last 1)"
 
 # --- 2. environment ----------------------------------------------------------
 
-Write-Head '2/5  Building the environment'
+Write-Head '2/6  Building the environment'
 Push-Location $RepoDir
 try { uv sync --quiet } finally { Pop-Location }
 
@@ -56,7 +56,7 @@ Write-Ok $PythonBin
 
 # --- 3. API key --------------------------------------------------------------
 
-Write-Head '3/5  Intervals.icu API key'
+Write-Head '3/6  Intervals.icu API key'
 Write-Host "  Get it at https://intervals.icu/settings - bottom of the page, 'Developer Settings'."
 $ApiKey = $env:INTERVALS_API_KEY
 if (-not $ApiKey) {
@@ -66,10 +66,24 @@ if (-not $ApiKey) {
 }
 if (-not $ApiKey) { Stop-Install 'No API key given.' }
 
-# --- 4. verify ---------------------------------------------------------------
+# --- 4. Garmin key (optional) ------------------------------------------------
 
-Write-Head '4/5  Verifying against the live API'
+Write-Head '4/6  Garmin Personal API key (optional)'
+Write-Host '  Adds stress, Body Battery and sleep stages. Everything else works without it.'
+Write-Host '  Create one at https://connect.garmin.com/app/settings/personalApiToken'
+$GarminKey = $env:GARMIN_PERSONAL_API_KEY
+if (-not $GarminKey) {
+    $secure = Read-Host '  Paste your Garmin key, or press Enter to skip' -AsSecureString
+    $GarminKey = [Runtime.InteropServices.Marshal]::PtrToStringAuto(
+        [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure))
+}
+if (-not $GarminKey) { Write-Ok 'skipped, a key registered earlier is kept' }
+
+# --- 5. verify ---------------------------------------------------------------
+
+Write-Head '5/6  Verifying against the live API'
 $env:INTERVALS_API_KEY = $ApiKey
+$env:GARMIN_PERSONAL_API_KEY = $GarminKey
 & $PythonBin (Join-Path $RepoDir 'selftest.py')
 if ($LASTEXITCODE -ne 0) {
     Write-Host ''
@@ -80,15 +94,16 @@ if ($LASTEXITCODE -ne 0) {
     if ($reply -notmatch '^[Yy]$') { Stop-Install 'Aborted.' }
 }
 
-# --- 5. register -------------------------------------------------------------
+# --- 6. register -------------------------------------------------------------
 
-Write-Head "5/5  Registering with $ClientName"
+Write-Head "6/6  Registering with $ClientName"
 New-Item -ItemType Directory -Force -Path (Split-Path $ConfigPath) | Out-Null
 if (-not (Test-Path $ConfigPath)) { '{}' | Set-Content -Path $ConfigPath -Encoding UTF8 }
 
 $env:CONFIG_PATH = $ConfigPath
 $env:PYTHON_BIN  = $PythonBin
 $env:API_KEY     = $ApiKey
+$env:GARMIN_KEY  = $GarminKey
 
 # Patching is done in Python: ConvertTo-Json mangles nested structures on
 # PowerShell 5.1 and would silently reshape unrelated settings.
@@ -108,11 +123,27 @@ if not isinstance(config, dict):
 backup = path + ".bak"
 shutil.copy(path, backup)
 
-config.setdefault("mcpServers", {})["garmin"] = {
-    "command": os.environ["PYTHON_BIN"],
-    "args": ["-m", "garmin_mcp_bridge.server"],
-    "env": {"INTERVALS_API_KEY": os.environ["API_KEY"]},
-}
+# Merge instead of replace, so a re-run keeps settings made by hand and a
+# Garmin key entered earlier. install.sh and install.ps1 share this block;
+# tests/test_installers.py checks that both behave the same.
+servers = config.setdefault("mcpServers", {})
+entry = servers.setdefault("garmin", {})
+keys = {"INTERVALS_API_KEY": os.environ["API_KEY"]}
+if os.environ.get("GARMIN_KEY"):
+    keys["GARMIN_PERSONAL_API_KEY"] = os.environ["GARMIN_KEY"]
+
+args = ["-m", "garmin_mcp_bridge.server"]
+custom_launcher = "command" in entry and entry.get("args") != args
+if not custom_launcher:
+    entry["command"] = os.environ["PYTHON_BIN"]
+    entry["args"] = args
+if custom_launcher and "env" not in entry:
+    # Most likely a wrapper that reads the keys from a secret store. Writing
+    # them here in plain text would defeat its purpose.
+    print("  warn  custom launch command kept, no keys written. It has to provide:")
+    print(f"        {', '.join(keys)}")
+else:
+    entry.setdefault("env", {}).update(keys)
 
 with open(path, "w", encoding="utf-8") as fh:
     json.dump(config, fh, indent=2, ensure_ascii=False)
@@ -129,6 +160,6 @@ Write-Head 'Done.'
 Write-Host "  Quit $ClientName completely (right-click the tray icon > Quit) and start it again."
 Write-Host '  Then ask it: "Call check_connection."'
 Write-Host ''
-Write-Host '  Your API key is stored in plain text in:'
+Write-Host '  API keys in this file are stored in plain text:'
 Write-Host "    $ConfigPath"
 Write-Host "  See the README section 'Keeping the key out of the config' for an alternative."
