@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-End-to-end check against the live Intervals.icu API.
+End-to-end check against the live Intervals.icu and Garmin APIs.
 
 Run this before wiring the server into an MCP client, so a failure points at
 credentials or the sync rather than at the MCP plumbing.
@@ -9,12 +9,17 @@ credentials or the sync rather than at the MCP plumbing.
 
 Add --write to also create and immediately delete a throwaway planned workout.
 That is the only way to confirm the path that pushes sessions to your watch.
+
+The Garmin checks run only if GARMIN_PERSONAL_API_KEY is set, and report counts
+rather than health values.
 """
 
+import os
 import sys
 from datetime import date, timedelta
 
 from garmin_mcp_bridge.client import IntervalsClient, IntervalsError
+from garmin_mcp_bridge.garmin_client import GarminError, GarminPersonalClient
 
 PASS, FAIL, SKIP = "PASS", "FAIL", "SKIP"
 results: list[tuple[str, str, str]] = []
@@ -23,10 +28,51 @@ results: list[tuple[str, str, str]] = []
 def check(name: str, fn):
     try:
         results.append((PASS, name, fn()))
-    except IntervalsError as exc:
+    except (IntervalsError, GarminError) as exc:
         results.append((FAIL, name, str(exc)))
     except Exception as exc:  # noqa: BLE001 - a selftest reports everything
         results.append((FAIL, name, f"{type(exc).__name__}: {exc}"))
+
+
+def check_garmin(oldest: str, newest: str) -> None:
+    if not os.environ.get("GARMIN_PERSONAL_API_KEY", "").strip():
+        results.append((SKIP, "garmin personal api", "optional, GARMIN_PERSONAL_API_KEY not set"))
+        return
+
+    garmin: dict = {}
+
+    def _summaries():
+        garmin["api"] = GarminPersonalClient()
+        rows = garmin["api"].get_daily_summaries(oldest, newest)
+        stress = sum(1 for r in rows if (r.get("stress") or {}).get("avgLevel") is not None)
+        battery = sum(1 for r in rows if (r.get("bodyBattery") or {}).get("maxValue") is not None)
+        return f"{len(rows)} days, {stress} with stress, {battery} with Body Battery"
+
+    def _hrv():
+        return f"{len(garmin['api'].get_hrv_summaries(oldest, newest))} nights"
+
+    def _sleep():
+        rows = garmin["api"].get_sleep_summaries(oldest, newest)
+        garmin["nights"] = [r["calendarDate"] for r in rows if r.get("sleepTimeSeconds")]
+        return f"{len(garmin['nights'])} nights"
+
+    def _sleep_detail():
+        if not garmin["nights"]:
+            return "no night available to inspect"
+        night = garmin["api"].get_sleep(garmin["nights"][-1])
+        stages = sum(1 for k in ("deep", "light", "rem") if night.get(f"{k}SleepSeconds"))
+        return f"{stages} of 3 sleep stages, score {'yes' if night.get('sleepScores') else 'no'}"
+
+    check("garmin key + daily summaries", _summaries)
+    if results[-1][0] == FAIL:
+        for name in ("garmin hrv", "garmin sleep", "garmin sleep detail"):
+            results.append((SKIP, name, "daily summaries failed"))
+        return
+    check("garmin hrv", _hrv)
+    check("garmin sleep", _sleep)
+    if "nights" in garmin:
+        check("garmin sleep detail", _sleep_detail)
+    garmin["api"].close()
 
 
 def main() -> int:
@@ -102,6 +148,7 @@ def main() -> int:
     check("activity streams", _streams)
     check("wellness (HRV/sleep/RHR)", _wellness)
     check("calendar events", _events)
+    check_garmin(month_ago, today_str)
 
     if write_mode:
         def _write():
