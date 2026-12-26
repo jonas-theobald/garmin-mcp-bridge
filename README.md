@@ -327,12 +327,12 @@ exec /absolute/path/to/.venv/bin/python -m garmin_mcp_bridge.server
 The server itself stores nothing. Garmin may be the only place that holds your stress and Body Battery history, and access ends when the API key expires. `scripts/archive_garmin.py` keeps a copy of the data behind `get_recovery`, one JSON file per day with everything Garmin sends:
 
 ```bash
-GARMIN_PERSONAL_API_KEY=your_garmin_key uv run scripts/archive_garmin.py
+uv run --env-file .env scripts/archive_garmin.py
 ```
 
 The first run goes back one year (`--since YYYY-MM-DD` for more), later runs only fetch what is new. Files go to `~/GarminArchive`; choose another folder with `--dir`. They contain **health data in plain text**, so the script refuses to write into a Git repository. Include the folder in your backups.
 
-**Weekly on macOS:** store the key in the Keychain [as described above](#keeping-the-key-out-of-the-config), then:
+**Weekly on macOS:** the job takes the key from `.env` or from the Keychain, [both described above](#keeping-the-key-out-of-the-config). Set up one of them, then:
 
 ```bash
 JOB=~/Library/LaunchAgents/garmin-mcp-bridge.archive.plist

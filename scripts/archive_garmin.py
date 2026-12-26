@@ -14,7 +14,8 @@ two weeks, because a watch may sync late. Older days are only ever completed,
 never changed, so a problem on Garmin's side cannot damage the archive.
 
 The key comes from GARMIN_PERSONAL_API_KEY or, on macOS, from the Keychain item
-"garmin-personal-api".
+"garmin-personal-api". The scheduled job loads the repository's .env if there is
+one.
 
     --dir PATH         Target folder. Defaults to ~/GarminArchive.
     --since DATE       Go back to this day (YYYY-MM-DD) and fill gaps.
@@ -30,6 +31,7 @@ import getpass
 import json
 import os
 import plistlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -46,6 +48,7 @@ SOURCES = {
     "sleep": "get_sleep_summaries",
     "hrv": "get_hrv_summaries",
 }
+REPOSITORY = Path(__file__).resolve().parent.parent
 FIRST_RUN_DAYS = 365
 REFRESH_DAYS = 14
 KEYCHAIN_SERVICE = "garmin-personal-api"
@@ -192,11 +195,20 @@ def notify(message: str) -> None:
 
 def schedule(root: Path) -> str:
     """A launchd job for Mondays at 9. A Mac asleep at that time catches up on waking."""
+    python = [sys.executable]
+    env_file = REPOSITORY / ".env"
+    if env_file.exists():
+        # launchd passes no shell environment, so uv has to load the file.
+        uv = shutil.which("uv")
+        if not uv:
+            raise ArchiveError("uv is not on the PATH, but the job needs it to load .env.")
+        python = [uv, "run", "--no-sync", "--project", str(REPOSITORY),
+                  "--env-file", str(env_file), "python"]
     log = str(root / "archive.log")
     return plistlib.dumps({
         "Label": SCHEDULE_LABEL,
         "ProgramArguments": [
-            sys.executable, str(Path(__file__).resolve()), "--notify", "--dir", str(root),
+            *python, str(Path(__file__).resolve()), "--notify", "--dir", str(root),
         ],
         "StartCalendarInterval": {"Weekday": 1, "Hour": 9, "Minute": 0},
         "StandardOutPath": log,
