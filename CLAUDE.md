@@ -4,26 +4,37 @@ Context for Claude Code working in this repository.
 
 ## What this is
 
-An MCP server that exposes Garmin training data to MCP clients by talking to the
-Intervals.icu REST API. Garmin has no public API for individuals, so Intervals.icu
-— which syncs bidirectionally with Garmin Connect — is the bridge.
+An MCP server that exposes Garmin training data to MCP clients. It has two sources:
 
-Read-only tools cover activities, streams and wellness. The write path creates
-planned workouts that Intervals.icu pushes to the user's watch.
+- **Intervals.icu REST API** (required). Syncs bidirectionally with Garmin Connect.
+  Source for activities, streams, zones, wellness and CTL/ATL, and for all calendar
+  writes: planned workouts that Intervals.icu pushes to the user's watch.
+- **Garmin Personal API** (optional, needs `GARMIN_PERSONAL_API_KEY`). Garmin's
+  official read-only API for individuals. Source for recovery data only: stress,
+  Body Battery, HRV and sleep stages.
+
+Without a Garmin key the server must start and the Intervals.icu tools must work
+unchanged.
 
 ## Architecture
 
 ```
 garmin_mcp_bridge/
-  client.py   Intervals.icu REST client. NO MCP dependency — keep it that way.
-  server.py   FastMCP tool definitions, stdio transport. Thin layer over client.
-selftest.py   End-to-end check against the live API.
-scripts/      install.sh (macOS/Linux), install.ps1 (Windows)
+  client.py         Intervals.icu REST client. NO MCP dependency — keep it that way.
+  garmin_client.py  Garmin Personal API client. Same rule.
+  server.py         FastMCP tool definitions, stdio transport. Thin layer over both.
+tests/              Offline unit tests on httpx.MockTransport.
+selftest.py         End-to-end check against the live APIs.
+scripts/            install.sh (macOS/Linux), install.ps1 (Windows),
+                    probe_garmin.py (structure and range limits of Garmin's API)
 ```
 
-The separation is deliberate: `client.py` must stay transport-agnostic so the
+The separation is deliberate: the clients must stay transport-agnostic so the
 server can later be moved to HTTP/SSE (e.g. on a Raspberry Pi reacting to
-webhooks) by replacing `server.py` alone. Do not import `mcp` in `client.py`.
+webhooks) by replacing `server.py` alone. Do not import `mcp` in either client.
+
+Both installers embed the same Python block that merges the server entry into the
+client config. Change both; `tests/test_installers.py` runs each of them.
 
 ## Hard constraints
 
@@ -37,27 +48,41 @@ behaviour in the codebase and it is counter-intuitive, so it is easy to
 
 **Keep the browser-like User-Agent** in `client.py`. Intervals.icu sits behind
 Cloudflare, which challenges default Python library user agents and returns
-sporadic 403s.
+sporadic 403s. `garmin_client.py` identifies itself honestly; keep that too.
 
-**Never commit an API key.** `INTERVALS_API_KEY` comes from the environment.
-There is no key in the repo and none should appear in tests, fixtures or docs —
-use obviously fake placeholders.
+**Never commit an API key.** `INTERVALS_API_KEY` and `GARMIN_PERSONAL_API_KEY`
+come from the environment. There is no key in the repo and none should appear in
+tests, fixtures or docs — use obviously fake placeholders. The same goes for real
+health data: fixtures are synthetic.
+
+**Never quote response bodies or HTTP exceptions in a `GarminError`.** `httpx`
+puts an invalid header, and with it the key, into some exception messages.
+
+**Missing is not 0.** Garmin omits or nulls what it did not measure. Leave such
+fields out; a real 0 must survive. Filter with `is None`, never by truthiness.
 
 ## Testing
 
-There is no unit test suite. Verification runs against the live API:
+Unit tests run offline against `httpx.MockTransport`, need no key and run in CI
+together with the linter:
+
+```bash
+uv run ruff check .
+uv run pytest
+```
+
+Behaviour of the real APIs is verified separately:
 
 ```bash
 INTERVALS_API_KEY=your_key uv run selftest.py          # read paths
 INTERVALS_API_KEY=your_key uv run selftest.py --write  # plus workout creation
 ```
 
+The Garmin checks are skipped unless `GARMIN_PERSONAL_API_KEY` is set as well.
+
 The `--write` run creates a workout 90 days out and deletes it again. It fails
 deliberately if the description was not parsed into steps, which is the
 regression guard for the `workout_doc` constraint above.
-
-When changing request-building logic without a key at hand, test against
-`httpx.MockTransport` rather than hitting the API.
 
 ## Conventions
 
@@ -79,9 +104,10 @@ Tool responses go into a model's context window. Two rules follow:
   raw data first. A long activity is 10,000+ samples per stream.
 - Activity payloads are filtered through `_ACTIVITY_FIELDS` in `server.py`.
   The raw API returns 200+ fields, mostly cycling power metrics. Add fields
-  there when needed rather than returning everything.
+  there when needed rather than returning everything. The Garmin tools use the
+  `_RECOVERY_*` and `_SLEEP_*` allowlists in the same file.
 
-## API notes
+## API notes: Intervals.icu
 
 - Auth: HTTP Basic, username is the literal string `API_KEY`, password is the key.
 - Athlete id `0` resolves to the key owner. No athlete id needs configuring.
@@ -90,11 +116,26 @@ Tool responses go into a model's context window. Two rules follow:
 - Intervals.icu does not compute planned training load for HR-based runs, only
   for power-based workouts. Callers must pass `training_load` explicitly.
 
+## API notes: Garmin Personal API
+
+The OpenAPI spec is embedded in Garmin's Swagger page. It is not fully accurate, so
+check field names and types with `scripts/probe_garmin.py`, which prints structure
+without values.
+
+- Auth: the key is exchanged for a 24 h access token. That response is the bare JWT
+  as plain text, not JSON. There is no refresh token; exchange the key again.
+- Keys last one year at most. Users have to create a new one by hand.
+- Too long a range returns HTTP 400 without a reason. The limits are constants in
+  `garmin_client.py`.
+- Sleep summaries contain a row with `calendarDate: null` for a night without sleep.
+- Sleep timestamps are epoch milliseconds, not the date-time strings the spec
+  promises. `server.py` derives the UTC offset from the local minus the GMT value.
+- Daily summaries include the daily stress and Body Battery figures, so the separate
+  endpoints for those are not used.
+- Garmin mentions rate limits but publishes no numbers.
+
 ## Known gaps
 
-Garmin-proprietary metrics — Body Battery, stress score, Training Readiness,
-detailed sleep stages — are computed by Garmin and not fully exposed through
-Intervals.icu. They are not available here. Adding them would require talking to
-Garmin directly via the unofficial `python-garminconnect` library, which needs
-full account credentials and breaks whenever Garmin changes something. Weigh
-that trade-off carefully before adding it.
+Training Readiness and Garmin's Training Load are in neither API and therefore not
+available. Do not add them through the unofficial `python-garminconnect` library: it
+needs the full account credentials and breaks whenever Garmin changes something.
