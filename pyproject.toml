@@ -7,7 +7,8 @@ requires-python = ">=3.10"
 license = { text = "MIT" }
 keywords = ["mcp", "garmin", "intervals.icu", "training", "triathlon", "running", "claude"]
 dependencies = [
-    "mcp>=1.2.0",
+    # 2.0 renamed FastMCP and changed other APIs the server uses.
+    "mcp>=1.2.0,<2",
     "httpx>=0.27.0",
 ]
 
