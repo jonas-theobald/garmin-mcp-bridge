@@ -3,7 +3,8 @@ MCP server exposing Garmin training data to Claude.
 
 Activities, streams, zones, CTL/ATL and the calendar come from Intervals.icu.
 Recovery data comes from Garmin's own Personal API and is optional: without a
-Garmin key only the recovery tools report an error.
+Garmin key only the recovery tools report an error. With one, check_connection
+also compares the activities of both sources.
 
 Transport is stdio: Claude Desktop launches this file as a subprocess. All
 domain logic lives in client.py and garmin_client.py, so swapping in an HTTP
@@ -18,7 +19,7 @@ from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 
-from .client import IntervalsClient, summarize_stream
+from .client import IntervalsClient, IntervalsError, summarize_stream
 from .garmin_client import GarminAuthError, GarminError, GarminPersonalClient, parse_date
 
 mcp = FastMCP("intervals-icu")
@@ -107,6 +108,13 @@ _RECOVERY_SLEEP_FIELDS = {
 # A week without a single value for a field is worth a warning in get_recovery.
 _SUSPICIOUS_ABSENCE_DAYS = 7
 
+# check_connection looks this far back for activities that did not get synced.
+_SYNC_CHECK_DAYS = 30
+# A new activity takes a while to reach Intervals.icu. That is not a gap yet.
+_SYNC_GRACE = timedelta(hours=1)
+_SYNC_START_TOLERANCE = timedelta(minutes=5)
+_SYNC_LISTED = 10
+
 _SLEEP_STAGE_FIELDS = {
     "deep_min": (("deepSleepSeconds",), 60),
     "light_min": (("lightSleepSeconds",), 60),
@@ -182,6 +190,67 @@ def never_reported(records: list[dict], fields: dict) -> list[str]:
     """
     seen = {name for record in records for name in _extract(record, fields)}
     return [name for name in fields if name not in seen]
+
+
+def missing_in_intervals(garmin: list[dict], intervals: list[dict]) -> list[dict]:
+    """Garmin activities that have no counterpart among the Intervals.icu ones.
+
+    What Intervals.icu gets from Garmin directly carries Garmin's id as its
+    external_id. Anything that took another way, such as Strava or an upload,
+    does not and is recognised by its start time.
+    """
+    ids = {str(a.get("external_id")) for a in intervals}
+    starts = [
+        datetime.fromisoformat(a["start_date_local"])
+        for a in intervals if a.get("start_date_local")
+    ]
+    synced_before = datetime.now(timezone.utc).replace(tzinfo=None) - _SYNC_GRACE
+
+    def arrived(activity: dict) -> bool:
+        if str(activity["activityId"]) in ids:
+            return True
+        start = datetime.fromisoformat(activity["startTimeLocal"])
+        return any(abs(start - other) <= _SYNC_START_TOLERANCE for other in starts)
+
+    return [
+        a for a in garmin
+        if datetime.fromisoformat(a["endTimeGMT"]) < synced_before and not arrived(a)
+    ]
+
+
+def activity_sync(intervals: IntervalsClient, garmin: GarminPersonalClient) -> dict:
+    """Compare the last weeks of both sources. Raises if one cannot be read."""
+    today = date.today()
+    oldest = today - timedelta(days=_SYNC_CHECK_DAYS)
+    recorded = garmin.list_activities(oldest.isoformat(), today.isoformat())
+    # The two can disagree on the time zone and thus on the date of an activity.
+    day = timedelta(days=1)
+    synced = intervals.list_activities((oldest - day).isoformat(), (today + day).isoformat())
+
+    missing = missing_in_intervals(recorded, synced)
+    result: dict[str, Any] = {
+        "checked": True,
+        "days": _SYNC_CHECK_DAYS,
+        "garmin_activities": len(recorded),
+        "missing_count": len(missing),
+    }
+    if missing:
+        result["missing"] = [
+            {
+                "start_date_local": a["startTimeLocal"],
+                "type": (a.get("activityType") or {}).get("typeKey"),
+            }
+            for a in missing[:_SYNC_LISTED]
+        ]
+        result["note"] = (
+            "Garmin has activities that Intervals.icu lacks, so load totals and CTL/ATL "
+            "are too low. Tell the user. The gap can be filled with 'Download old data' "
+            "in the Intervals.icu settings. If new activities do not arrive either, "
+            "disconnect the two in Intervals.icu and in Garmin Connect, then connect them "
+            "again. It is no fault if the user excluded that activity type from the sync "
+            "or deleted the activity in Intervals.icu."
+        )
+    return result
 
 
 # ------------------------------------------------------------------ read tools
@@ -638,14 +707,24 @@ def delete_planned_workout(event_id: int) -> dict:
 
 @mcp.tool()
 def check_connection() -> dict:
-    """Verify the API key works and report rate limit headroom.
+    """Verify the API keys, the activity sync and the rate limit headroom.
 
     ``garmin_personal_api`` reports on the optional second source separately:
     ``configured`` is false if no Garmin key is set, which is a valid setup
     that only disables the recovery tools. ``ok`` at the top level refers to
     Intervals.icu alone.
+
+    ``activity_sync`` is present only with a working Garmin key. It tells
+    whether the activities of the last 30 days made it from Garmin to
+    Intervals.icu. ``missing_count`` above 0 means that totals and CTL/ATL are
+    too low: pass ``note`` on to the user before drawing conclusions from them.
+    ``missing`` names the latest ones. Activities that ended within the last
+    hour are not counted as missing. ``checked`` is false if the comparison
+    itself failed, which says nothing about the sync.
     """
     athlete = client().get_athlete()
+    garmin = _garmin_status()
+    sync = {"activity_sync": _sync_status()} if garmin["ok"] else {}
     limit = client().rate_limit
     return {
         "ok": True,
@@ -653,7 +732,8 @@ def check_connection() -> dict:
         "name": athlete.get("name"),
         "rate_limit_remaining_15min": limit.window_remaining,
         "rate_limit_remaining_day": limit.daily_remaining,
-        "garmin_personal_api": _garmin_status(),
+        "garmin_personal_api": garmin,
+        **sync,
     }
 
 
@@ -671,6 +751,17 @@ def _garmin_status() -> dict:
         error = f"Unexpected {type(exc).__name__} while calling Garmin."
         return {"configured": True, "ok": False, "error": error}
     return {"configured": True, "ok": True}
+
+
+def _sync_status() -> dict:
+    """Never raises, for the same reason as _garmin_status."""
+    try:
+        return activity_sync(client(), garmin_client())
+    except (IntervalsError, GarminError) as exc:
+        return {"checked": False, "error": str(exc)}
+    except Exception as exc:
+        error = f"Unexpected {type(exc).__name__} while comparing activities."
+        return {"checked": False, "error": error}
 
 
 def main() -> None:

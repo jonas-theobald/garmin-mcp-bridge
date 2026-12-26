@@ -102,6 +102,12 @@ ENDPOINTS = (
         {"includeAll": "true"},
         structure_days=366,
     ),
+    Endpoint(
+        "activities",
+        "/activitylist-service/activities/search/activities",
+        {"startDate": "{start}", "endDate": "{end}"},
+        structure_days=31,
+    ),
 )
 
 

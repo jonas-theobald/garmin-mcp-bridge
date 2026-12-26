@@ -10,8 +10,9 @@ An MCP server that exposes Garmin training data to MCP clients. It has two sourc
   Source for activities, streams, zones, wellness and CTL/ATL, and for all calendar
   writes: planned workouts that Intervals.icu pushes to the user's watch.
 - **Garmin Personal API** (optional, needs `GARMIN_PERSONAL_API_KEY`). Garmin's
-  official read-only API for individuals. Source for recovery data only: stress,
-  Body Battery, HRV and sleep stages.
+  official read-only API for individuals. Source for recovery data: stress, Body
+  Battery, HRV and sleep stages. Its activity list only serves `check_connection`,
+  which compares it with Intervals.icu to notice a broken sync.
 
 Without a Garmin key the server must start and the Intervals.icu tools must work
 unchanged.
@@ -138,6 +139,9 @@ without values.
 - Garmin omits a stress level's duration when it is 0 minutes. The four levels plus
   activity and uncategorized add up to `totalDurationInMillis` exactly (180 of 180
   days checked in December 2026).
+- The activity list filters by local start date. Its times are `YYYY-MM-DD HH:MM:SS`
+  strings without an offset. Its `activityId` is the `external_id` in Intervals.icu if
+  the activity came from Garmin directly (true for all checked in December 2026).
 - Garmin mentions rate limits but publishes no numbers.
 
 ## Known gaps

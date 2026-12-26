@@ -14,6 +14,7 @@ from conftest import FAKE_GARMIN_KEY, FakeGarmin, fake_token
 
 from garmin_mcp_bridge import __version__, garmin_client
 from garmin_mcp_bridge.garmin_client import (
+    ACTIVITIES_PAGE_SIZE,
     DAILY_SUMMARIES_MAX_DAYS,
     HRV_SUMMARIES_MAX_DAYS,
     SLEEP_SUMMARIES_MAX_DAYS,
@@ -182,6 +183,34 @@ def test_rows_without_a_date_are_dropped(garmin_client_for):
     fake = FakeGarmin(lambda request: httpx.Response(200, json=payload))
     rows = garmin_client_for(fake).get_sleep_summaries("2026-01-01", "2026-01-02")
     assert rows == [{"calendarDate": "2026-01-02"}]
+
+
+def _activity_pages(total: int, honours_start: bool = True):
+    def data(request: httpx.Request) -> httpx.Response:
+        start = int(request.url.params["start"]) if honours_start else 0
+        end = min(start + int(request.url.params["limit"]), total)
+        return httpx.Response(200, json=[{"activityId": i} for i in range(start, end)])
+
+    return data
+
+
+@pytest.mark.parametrize(
+    ("total", "requests"),
+    [(0, 1), (3, 1), (ACTIVITIES_PAGE_SIZE, 2), (2 * ACTIVITIES_PAGE_SIZE + 1, 3)],
+)
+def test_activities_are_read_page_by_page(garmin_client_for, total, requests):
+    fake = FakeGarmin(_activity_pages(total))
+    rows = garmin_client_for(fake).list_activities("2026-01-01", "2026-01-31")
+
+    assert [row["activityId"] for row in rows] == list(range(total))
+    assert len(fake.requests) == requests
+    assert {_requested_range(r) for r in fake.requests} == {(date(2026, 1, 1), date(2026, 1, 31))}
+
+
+def test_paging_ends_even_if_the_offset_is_ignored(garmin_client_for):
+    fake = FakeGarmin(_activity_pages(1000, honours_start=False))
+    rows = garmin_client_for(fake).list_activities("2026-01-01", "2026-01-31")
+    assert (len(rows), len(fake.requests)) == (ACTIVITIES_PAGE_SIZE, 2)
 
 
 def test_no_content_response_means_no_rows(garmin_client_for):

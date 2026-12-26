@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import date, datetime, timedelta, timezone
+
 import httpx
 import pytest
 from conftest import FAKE_GARMIN_KEY, FakeGarmin
@@ -13,6 +15,7 @@ DAILY = "/usersummary-service/v2/dailysummaries"
 SLEEP = "/sleep-service/sleep/dailySleepSummariesByDate"
 SLEEP_DETAIL = "/sleep-service/sleep/dailySleep"
 HRV = "/hrv-service/hrv/daily/"
+ACTIVITIES = "/activitylist-service/activities/search/activities"
 
 DAILY_ROWS = {
     "data": [
@@ -68,6 +71,7 @@ def garmin_data(**overrides: httpx.Response):
         "daily": httpx.Response(200, json=DAILY_ROWS),
         "sleep": httpx.Response(200, json=SLEEP_ROWS),
         "hrv": httpx.Response(200, json=HRV_ROWS),
+        "activities": httpx.Response(200, json=[]),
     } | overrides
 
     def data(request: httpx.Request) -> httpx.Response:
@@ -78,6 +82,8 @@ def garmin_data(**overrides: httpx.Response):
             return responses["sleep"]
         if path.startswith(HRV):
             return responses["hrv"]
+        if path == ACTIVITIES:
+            return responses["activities"]
         return httpx.Response(404)
 
     return data
@@ -359,8 +365,11 @@ def test_night_without_score_or_timing_omits_them(install_garmin_client):
 
 
 def _athlete(request: httpx.Request) -> httpx.Response:
+    is_list = request.url.path.endswith("/activities")
     return httpx.Response(
-        200, json={"id": "i1", "name": "Test"}, headers={"X-RateLimit-Remaining": "10,20"}
+        200,
+        json=[] if is_list else {"id": "i1", "name": "Test"},
+        headers={"X-RateLimit-Remaining": "10,20"},
     )
 
 
@@ -384,7 +393,10 @@ def test_connection_with_working_garmin_key(install_server_client, install_garmi
     install_server_client(_athlete)
     install_garmin_client(FakeGarmin(garmin_data()))
     assert server.check_connection() == INTERVALS_STATUS | {
-        "garmin_personal_api": {"configured": True, "ok": True}
+        "garmin_personal_api": {"configured": True, "ok": True},
+        "activity_sync": {
+            "checked": True, "days": 30, "garmin_activities": 0, "missing_count": 0,
+        },
     }
 
 
@@ -406,6 +418,129 @@ def test_garmin_failure_does_not_break_the_intervals_result(
     assert result == INTERVALS_STATUS
     assert garmin["configured"] is True and garmin["ok"] is False
     assert garmin["error"] and FAKE_GARMIN_KEY not in garmin["error"]
+
+
+def _recorded(number: int, hours_ago: float = 48, utc_offset: int = 2, **fields) -> dict:
+    """An activity of one hour as Garmin lists it; ``hours_ago`` is when it ended."""
+    end = datetime.now(timezone.utc) - timedelta(hours=hours_ago)
+    start_local = end - timedelta(hours=1) + timedelta(hours=utc_offset)
+    return {
+        "activityId": number,
+        "activityName": "synthetic name",
+        "activityType": {"typeKey": "running"},
+        "startTimeLocal": f"{start_local:%Y-%m-%d %H:%M:%S}",
+        "endTimeGMT": f"{end:%Y-%m-%d %H:%M:%S}",
+    } | fields
+
+
+def _synced(activity: dict, shift: float = 0, **fields) -> dict:
+    """The same activity as Intervals.icu lists it."""
+    start = datetime.fromisoformat(activity["startTimeLocal"]) + timedelta(minutes=shift)
+    return {
+        "id": "i1",
+        "external_id": str(activity["activityId"]),
+        "start_date_local": start.isoformat(),
+    } | fields
+
+
+@pytest.fixture
+def sync_of(install_server_client, install_garmin_client):
+    """Run check_connection on two activity lists; returns activity_sync."""
+
+    def _run(garmin, intervals) -> dict:
+        def intervals_handler(request: httpx.Request) -> httpx.Response:
+            if not request.url.path.endswith("/activities"):
+                return _athlete(request)
+            _run.requests.append(request)
+            return intervals if isinstance(intervals, httpx.Response) else httpx.Response(
+                200, json=intervals
+            )
+
+        if not isinstance(garmin, httpx.Response):
+            garmin = httpx.Response(200, json=garmin)
+        fake = FakeGarmin(garmin_data(activities=garmin))
+        install_server_client(intervals_handler)
+        install_garmin_client(fake)
+        result = server.check_connection()
+        _run.requests += fake.requests
+        assert result["ok"] is True
+        assert result["garmin_personal_api"] == {"configured": True, "ok": True}
+        return result["activity_sync"]
+
+    _run.requests = []
+    return _run
+
+
+def test_missing_activities_are_named(sync_of):
+    arrived, lost = _recorded(1), _recorded(2, hours_ago=24)
+    sync = sync_of([lost, arrived], [_synced(arrived)])
+
+    assert "Tell the user" in sync.pop("note")
+    assert sync == {
+        "checked": True, "days": 30, "garmin_activities": 2, "missing_count": 1,
+        "missing": [{"start_date_local": lost["startTimeLocal"], "type": "running"}],
+    }
+
+
+@pytest.mark.parametrize(
+    ("changes", "missing"),
+    [
+        # Garmin's id is enough, even if the two disagree on the time zone.
+        ({"shift": 120}, 0),
+        # Strava and uploads: another id or none, so the start time decides.
+        ({"shift": 1, "external_id": "other"}, 0),
+        ({"shift": -1, "external_id": None}, 0),
+        ({"shift": 30, "external_id": "other"}, 1),
+        ({"external_id": None, "start_date_local": None}, 1),
+    ],
+)
+def test_activities_are_matched_by_id_or_start(sync_of, changes, missing):
+    activity = _recorded(1)
+    assert sync_of([activity], [_synced(activity, **changes)])["missing_count"] == missing
+
+
+def test_a_new_activity_is_not_missing_yet(sync_of):
+    # Offsets differ on purpose: the age must come from UTC, not from local time.
+    for utc_offset in (-10, 13):
+        fresh = _recorded(1, hours_ago=0.5, utc_offset=utc_offset)
+        old = _recorded(2, hours_ago=1.5, utc_offset=utc_offset)
+        sync = sync_of([fresh, old], [])
+        assert (sync["garmin_activities"], sync["missing_count"]) == (2, 1)
+        assert sync["missing"][0]["start_date_local"] == old["startTimeLocal"]
+
+
+def test_a_long_gap_is_counted_in_full_but_listed_briefly(sync_of):
+    sync = sync_of([_recorded(n, hours_ago=2 + n) for n in range(25)], [])
+    assert (sync["missing_count"], len(sync["missing"])) == (25, 10)
+
+
+def test_intervals_is_asked_for_a_day_more_on_both_sides(sync_of):
+    sync_of([], [])
+    today = date.today()
+    intervals, garmin = (
+        next(r.url.params for r in sync_of.requests if r.url.path.endswith(path))
+        for path in ("/athlete/0/activities", ACTIVITIES)
+    )
+    assert garmin["startDate"] == (today - timedelta(days=30)).isoformat()
+    assert garmin["endDate"] == today.isoformat()
+    assert intervals["oldest"] == (today - timedelta(days=31)).isoformat()
+    assert intervals["newest"] == (today + timedelta(days=1)).isoformat()
+
+
+@pytest.mark.parametrize(
+    ("garmin", "intervals", "error"),
+    [
+        (httpx.Response(500), [], "Garmin returned 500"),
+        ([], httpx.Response(500, text="synthetic"), "Intervals.icu returned 500"),
+        ([{"activityId": 1, "endTimeGMT": "synthetic"}], [], "Unexpected ValueError"),
+        ([{"synthetic": 1}], [], "Unexpected KeyError"),
+    ],
+    ids=["garmin fails", "intervals fails", "other format", "renamed field"],
+)
+def test_a_failed_comparison_is_not_reported_as_a_gap(sync_of, garmin, intervals, error):
+    sync = sync_of(garmin, intervals)
+    assert sync["checked"] is False and error in sync["error"]
+    assert set(sync) == {"checked", "error"}
 
 
 def test_tools_explain_a_missing_key():

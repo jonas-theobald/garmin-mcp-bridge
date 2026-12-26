@@ -24,7 +24,7 @@ Eleven tools your MCP client can call. Nine use Intervals.icu:
 
 | Tool | What it does |
 |---|---|
-| `check_connection` | Verify the API keys, report rate limit headroom |
+| `check_connection` | Verify the API keys, report rate limit headroom. With a Garmin key, also name activities that did not reach Intervals.icu |
 | `get_athlete_profile` | Thresholds, HR/pace/power zones, FTP, weight |
 | `list_activities` | Activities in a date range, with totals for time, distance, elevation and load |
 | `get_activity` | One session in detail, including detected intervals |
@@ -273,6 +273,8 @@ If you get `false`, open the workout in the Intervals.icu web app and save it â€
 **Recovery tools fail, everything else works.** Ask for `check_connection` and look at `garmin_personal_api`. `configured: false` means the server sees no `GARMIN_PERSONAL_API_KEY`. A rejected key is usually expired or was copied incompletely; [create a new one](#5-optional-create-a-garmin-personal-api-key).
 
 **Zero activities.** The backfill has not run â€” see step 3. Wellness and activities backfill separately.
+
+**Recent activities are missing.** The activity sync can stop while wellness data keeps arriving. Nothing fails then, but totals and CTL/ATL are too low. With a Garmin key, `check_connection` compares the last 30 days of both sources and names what is missing under `activity_sync`, so ask for it at the start of a coaching session. To fill the gap, use **Download old data**. If new activities do not arrive either, disconnect on both sides and reconnect. [Step 3](#3-run-the-backfill) describes both.
 
 **Sporadic 403s.** Intervals.icu sits behind Cloudflare, which challenges default library user agents. The client sends a browser-like `User-Agent` for this reason; do not remove it.
 

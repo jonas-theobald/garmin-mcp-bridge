@@ -11,6 +11,7 @@ that a row names, run that check. If you find a new way to break things, add a r
 | Missing data is reported as 0, or a real 0 disappears | `test_garmin_tools.py` | every PR |
 | Garmin renames a field, which then silently disappears | `get_recovery` adds a warning after a week without a value; `selftest.py` reports `WARN garmin field names` | every call; before a release |
 | Garmin changes a limit, the token format or an endpoint | `selftest.py`, then `scripts/probe_garmin.py` for details | before a release, or when a tool reports errors |
+| Activities stop reaching Intervals.icu, so CTL/ATL are too low without any error | `check_connection` compares the last 30 days with Garmin's list; `selftest.py` reports `WARN activity sync`; `test_garmin_tools.py` tests the comparison | every call; before a release; every PR |
 | The Garmin key expires | Garmin's email a week before; `check_connection` | when it happens |
 | Garmin is down or the key is missing | `test_garmin_tools.py`: Intervals.icu tools and the other sources keep working | every PR |
 | Re-running an installer damages the client config | `test_installers.py`, plus a syntax check of both scripts in CI | every PR |
