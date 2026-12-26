@@ -120,33 +120,46 @@ except json.JSONDecodeError as exc:
 if not isinstance(config, dict):
     sys.exit(f"  error {path} does not contain a JSON object.")
 
-backup = path + ".bak"
-shutil.copy(path, backup)
-
 # Merge instead of replace, so a re-run keeps settings made by hand and a
 # Garmin key entered earlier. install.sh and install.ps1 share this block;
 # tests/test_installers.py checks that both behave the same.
-servers = config.setdefault("mcpServers", {})
-entry = servers.setdefault("garmin", {})
+entry = config.setdefault("mcpServers", {}).setdefault("garmin", {})
 keys = {"INTERVALS_API_KEY": os.environ["API_KEY"]}
 if os.environ.get("GARMIN_KEY"):
     keys["GARMIN_PERSONAL_API_KEY"] = os.environ["GARMIN_KEY"]
 
 args = ["-m", "garmin_mcp_bridge.server"]
-custom_launcher = "command" in entry and entry.get("args") != args
+custom_launcher = bool(entry) and entry.get("args") != args
+launcher = " ".join(str(part) for part in [entry.get("command"), *(entry.get("args") or [])])
+if custom_launcher and "garmin_mcp_bridge" not in launcher.replace("-", "_"):
+    # Any other program can be registered under this name, and it would be
+    # started with the keys. Better to stop than to guess.
+    sys.exit(
+        f"  error 'garmin' in {path} does not visibly start this server.\n"
+        "        Nothing was changed there. If it is your own wrapper for this server, it\n"
+        f"        keeps working and has to provide: {', '.join(keys)}\n"
+        "        Otherwise rename that entry and run this installer again."
+    )
+
 if not custom_launcher:
     entry["command"] = os.environ["PYTHON_BIN"]
     entry["args"] = args
-if custom_launcher and "env" not in entry:
-    # Most likely a wrapper that reads the keys from a secret store. Writing
-    # them here in plain text would defeat its purpose.
+if custom_launcher and "INTERVALS_API_KEY" not in (entry.get("env") or {}):
+    # The keys come from somewhere else, such as a .env file. Writing them here
+    # in plain text would defeat its purpose.
     print("  warn  custom launch command kept, no keys written. It has to provide:")
     print(f"        {', '.join(keys)}")
 else:
-    entry.setdefault("env", {}).update(keys)
+    entry["env"] = {**(entry.get("env") or {}), **keys}
 
-with open(path, "w", encoding="utf-8") as fh:
-    json.dump(config, fh, indent=2, ensure_ascii=False)
+# Encoded before the file is opened, so a failure cannot leave half a config.
+data = json.dumps(config, indent=2, ensure_ascii=False).encode("utf-8")
+# Both files hold keys in plain text. The copy inherits the permissions.
+os.chmod(path, 0o600)
+backup = path + ".bak"
+shutil.copy(path, backup)
+with open(path, "wb") as fh:
+    fh.write(data)
 
 print(f"  ok    servers now configured: {', '.join(config['mcpServers'])}")
 print(f"  ok    backup written to {backup}")
