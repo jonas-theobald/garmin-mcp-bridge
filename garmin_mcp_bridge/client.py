@@ -14,6 +14,8 @@ from __future__ import annotations
 import os
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
@@ -98,7 +100,7 @@ class IntervalsClient:
         self._record_rate_limit(response)
 
         if response.status_code == 429 and retries > 0:
-            wait = int(response.headers.get("Retry-After", "5"))
+            wait = _retry_after_seconds(response)
             # Only wait out short throttles; a multi-minute backoff should
             # surface to the user rather than hang the MCP call.
             if wait <= 30:
@@ -204,6 +206,20 @@ class IntervalsClient:
 
 
 # --------------------------------------------------------------------- helpers
+
+
+def _retry_after_seconds(response: httpx.Response) -> int:
+    """Retry-After may be a number of seconds or an HTTP date. Defaults to 5."""
+    raw = response.headers.get("Retry-After", "").strip()
+    if raw.isdecimal():
+        return int(raw)
+    try:
+        moment = parsedate_to_datetime(raw)
+    except (TypeError, ValueError):
+        return 5
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return max(0, round((moment - datetime.now(timezone.utc)).total_seconds()))
 
 
 def downsample(values: list, target_points: int = 200) -> list:
