@@ -2,23 +2,29 @@
 
 Bring your Garmin training data into Claude — and push structured workouts back to your watch.
 
-Garmin has no public API for individuals. Their Connect Developer API is gated behind a partner agreement, and the unofficial scraping libraries break whenever Garmin changes something. This bridges the gap through [Intervals.icu](https://intervals.icu), which syncs with Garmin Connect in both directions and offers a documented API with a plain API key.
+It combines two documented APIs:
+
+- **[Intervals.icu](https://intervals.icu)** (required) syncs with Garmin Connect in both directions. It supplies activities, streams, zones and CTL/ATL, and it is the only way to write workouts.
+- **[Garmin's Personal API](https://developer.garmin.com/gc-developer-program/personal/personal-api)** (optional) has been open to individuals since October 2026. It is read-only and supplies what Intervals.icu does not carry: stress score, Body Battery and sleep stages.
 
 ```
-Garmin watch ──► Garmin Connect ──► Intervals.icu ──► this MCP server ──► Claude
-                       ▲                                                    │
-                       └────────── planned workouts ◄───────────────────────┘
+                     ┌──► Intervals.icu ──────────┐
+Garmin    Garmin     │                            ├──► this MCP server ──► Claude
+watch ──► Connect ───┤                            │                          │
+             ▲       └──► Personal API (optional)─┘                          │
+             │                                                               │
+             └─── Intervals.icu ◄─────────── planned workouts ◄──────────────┘
 ```
 
 Free, runs locally, no third-party service holding your data. Intervals.icu is free to use (donation-supported).
 
 ## What you get
 
-Nine tools your MCP client can call:
+Eleven tools your MCP client can call. Nine use Intervals.icu:
 
 | Tool | What it does |
 |---|---|
-| `check_connection` | Verify the API key, report rate limit headroom |
+| `check_connection` | Verify the API keys, report rate limit headroom |
 | `get_athlete_profile` | Thresholds, HR/pace/power zones, FTP, weight |
 | `list_activities` | Activities in a date range, with totals for time, distance, elevation and load |
 | `get_activity` | One session in detail, including detected intervals |
@@ -28,6 +34,13 @@ Nine tools your MCP client can call:
 | `create_planned_workout` | Create a structured workout → syncs to your watch |
 | `delete_planned_workout` | Remove a calendar entry |
 
+Two more use Garmin's Personal API and need the optional Garmin key:
+
+| Tool | What it does |
+|---|---|
+| `get_recovery` | Per day: stress, Body Battery, HRV, resting HR, sleep duration and score, plus means |
+| `get_sleep_detail` | One night: sleep stages, score and timing |
+
 Then ask things like *"compare my last four weeks of load to the block before"*, *"was my easy pace drifting?"*, or *"build tomorrow's threshold session and put it on my watch"*.
 
 ## Requirements
@@ -35,6 +48,7 @@ Then ask things like *"compare my last four weeks of load to the block before"*,
 - An MCP client. Claude Desktop is the reference; anything speaking MCP works.
 - A Garmin Connect account with activities in it.
 - An Intervals.icu account (free).
+- Optional: a Garmin Personal API key for the recovery tools.
 - Python 3.10+. The installer sets this up via [uv](https://docs.astral.sh/uv/) if you do not have it.
 
 ## Setup
@@ -65,7 +79,19 @@ Give it a few minutes. If nothing arrives after an hour, the connection itself i
 
 This key grants full access to your Intervals.icu data. Treat it like a password.
 
-### 5. Install
+### 5. Optional: create a Garmin Personal API key
+
+Skip this if you do not need stress, Body Battery or sleep stages. Everything else works without it, and you can add the key later by running the installer again.
+
+1. Log in to Garmin Connect in a browser and open [the Personal API Key page](https://connect.garmin.com/app/settings/personalApiToken).
+2. Select **Create Key**, accept the terms and choose an expiration period. The longest is one year.
+3. Copy the key right away. Garmin shows it only once.
+
+**The key expires**, after one year at the latest, and cannot be extended. Garmin sends an email about a week before. Create a new key then and run the installer again, or replace `GARMIN_PERSONAL_API_KEY` in your client config. Until you do, only the recovery tools fail.
+
+The key gives read access to your health data, so treat it like a password too. Garmin's terms limit the API to personal, non-commercial use.
+
+### 6. Install
 
 ```bash
 git clone https://github.com/jonas-theobald/garmin-mcp-bridge.git
@@ -84,9 +110,11 @@ cd garmin-mcp-bridge
 powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
 ```
 
-The installer checks for uv, builds the environment, asks for your API key, runs the full selftest against the live API, and registers the server with Claude Desktop — backing up your existing config first.
+The installer checks for uv, builds the environment, asks for your Intervals.icu key and optionally the Garmin key, runs the selftest against the live APIs, and registers the server with Claude Desktop — backing up your existing config first.
 
-### 6. Restart your client
+Running it again is safe: it updates the keys you enter and keeps your other settings for this server.
+
+### 7. Restart your client
 
 Quit Claude Desktop **completely** (Cmd+Q on macOS, tray icon → Quit on Windows) and start it again. It only reads the MCP config at startup.
 
@@ -105,7 +133,7 @@ INTERVALS_API_KEY=your_key uv run selftest.py
 
 ```bash
 cp .env.example .env
-# edit .env, set INTERVALS_API_KEY
+# edit .env, set INTERVALS_API_KEY and optionally GARMIN_PERSONAL_API_KEY
 uv run --env-file .env selftest.py
 ```
 
@@ -126,12 +154,15 @@ Then add this to your client's config file:
       "command": "/absolute/path/to/garmin-mcp-bridge/.venv/bin/python",
       "args": ["-m", "garmin_mcp_bridge.server"],
       "env": {
-        "INTERVALS_API_KEY": "your_key"
+        "INTERVALS_API_KEY": "your_key",
+        "GARMIN_PERSONAL_API_KEY": "your_garmin_key"
       }
     }
   }
 }
 ```
+
+Leave out the `GARMIN_PERSONAL_API_KEY` line if you do not use the recovery tools.
 
 Use an absolute path to the interpreter inside `.venv`, not `uv run`. The client starts the server without your shell environment, so `uv` will not be on its PATH. On Windows the interpreter is at `.venv\Scripts\python.exe`.
 
@@ -153,8 +184,11 @@ PASS  activity detail + intervals         Race — 49 intervals
 PASS  activity streams                    streams: {'heartrate': 37292, 'altitude': 37292}
 PASS  wellness (HRV/sleep/RHR)            31 days, 27 with HRV
 PASS  calendar events                     0 planned events in next 30d
+SKIP  garmin personal api                 optional, GARMIN_PERSONAL_API_KEY not set
 PASS  create + delete planned workout     created+deleted, 3 steps parsed
 ```
+
+With a Garmin key set, the `SKIP` line is replaced by checks for daily summaries, HRV and sleep. They report counts, not health values.
 
 To check the config and server as your client will actually launch them:
 
@@ -236,6 +270,8 @@ If you get `false`, open the workout in the Intervals.icu web app and save it �
 
 **401 Unauthorized.** The key was regenerated or copied incompletely. Get a fresh one from Developer Settings.
 
+**Recovery tools fail, everything else works.** Ask for `check_connection` and look at `garmin_personal_api`. `configured: false` means the server sees no `GARMIN_PERSONAL_API_KEY`. A rejected key is usually expired or was copied incompletely; [create a new one](#5-optional-create-a-garmin-personal-api-key).
+
 **Zero activities.** The backfill has not run — see step 3. Wellness and activities backfill separately.
 
 **Sporadic 403s.** Intervals.icu sits behind Cloudflare, which challenges default library user agents. The client sends a browser-like `User-Agent` for this reason; do not remove it.
@@ -254,11 +290,14 @@ The installer writes your API key in plain text into the client config. That is 
 security add-generic-password -a "$USER" -s intervals-icu -w "your_key"
 ```
 
+For the optional Garmin key, do the same with `-s garmin-personal-api`.
+
 Then point `command` at a wrapper script (`chmod +x` it) and drop the `env` block:
 
 ```bash
 #!/bin/bash
 export INTERVALS_API_KEY=$(security find-generic-password -a "$USER" -s intervals-icu -w)
+export GARMIN_PERSONAL_API_KEY=$(security find-generic-password -a "$USER" -s garmin-personal-api -w)
 exec /absolute/path/to/.venv/bin/python -m garmin_mcp_bridge.server
 ```
 
@@ -270,7 +309,11 @@ exec /absolute/path/to/.venv/bin/python -m garmin_mcp_bridge.server
 
 **Fields are filtered.** A raw activity payload carries 200+ fields, most of them cycling power metrics. The tools return a curated subset. If you need something that is missing, add it to `_ACTIVITY_FIELDS` in `server.py`.
 
-**Transport is separate from logic.** `client.py` has no MCP dependency. Moving this to an HTTP/SSE server — say, on a Raspberry Pi so a webhook can react to every upload — means replacing `server.py` only.
+**Missing is not zero.** Garmin leaves out what it did not measure. The recovery tools do the same and never fill a gap with 0, which would distort every average.
+
+**Long ranges are split.** Garmin limits the days per request and answers longer ranges with an unexplained HTTP 400. `garmin_client.py` splits them, using limits measured with `scripts/probe_garmin.py`. That script prints the structure of the API's responses without any values, so its output can be shared in an issue.
+
+**Transport is separate from logic.** `client.py` and `garmin_client.py` have no MCP dependency. Moving this to an HTTP/SSE server — say, on a Raspberry Pi so a webhook can react to every upload — means replacing `server.py` only.
 
 **Why not run it on a Pi today?** A stdio server is launched as a subprocess by the client, so it must live on the same machine. Remote hosting means HTTP transport, an auth layer, and TLS, for no benefit while the client only runs on your desktop anyway.
 
@@ -282,6 +325,7 @@ The undocumented behaviour above was established empirically against the live AP
 - [Uploading planned workouts](https://forum.intervals.icu/t/uploading-planned-workouts-to-intervals-icu/63624) — event payloads
 - [API Integration Cookbook](https://forum.intervals.icu/t/intervals-icu-api-integration-cookbook/80090) — wellness, activities, webhooks
 - [API reference](https://intervals.icu/api-docs.html)
+- [Garmin Personal API](https://developer.garmin.com/gc-developer-program/personal/personal-api), its [endpoint reference](https://developer.garmin.com/gc-developer-program/personal/swagger-docs/) and [Garmin's Python client](https://github.com/garmin/connect-personal-api-python)
 
 ## License
 
