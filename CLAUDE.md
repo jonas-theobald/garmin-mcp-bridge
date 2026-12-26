@@ -73,7 +73,8 @@ uv run ruff check .
 uv run pytest
 ```
 
-Behaviour of the real APIs is verified separately:
+`docs/safeguards.md` lists which risk each check covers. Behaviour of the real APIs
+is verified separately:
 
 ```bash
 INTERVALS_API_KEY=your_key uv run selftest.py          # read paths
