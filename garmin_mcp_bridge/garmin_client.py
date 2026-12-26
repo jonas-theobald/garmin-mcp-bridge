@@ -40,9 +40,9 @@ USER_AGENT = f"garmin-mcp-bridge/{__version__}"
 # Sleep: Garmin documents 31. The API accepted 32 and answered 33 with a bare
 # HTTP 400, so stay on the documented side.
 SLEEP_SUMMARIES_MAX_DAYS = 31
-# Daily summaries and HRV: 366 days were accepted, but ranges of a year came
-# back with clearly fewer rows than days. That may be missing history or silent
-# truncation; the response does not say. 180 days came back complete.
+# Daily summaries and HRV: 366 days were accepted, but the account used for
+# measuring had less history than that. 180 days is the longest range confirmed
+# to come back complete.
 DAILY_SUMMARIES_MAX_DAYS = 180
 HRV_SUMMARIES_MAX_DAYS = 180
 
