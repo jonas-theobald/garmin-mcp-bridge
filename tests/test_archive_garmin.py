@@ -236,6 +236,7 @@ def test_single_failing_source_fails_the_run(command, garmin):
 
 
 def test_schedule_is_a_valid_launchd_job_without_a_key(archive, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(archive, "REPOSITORY", tmp_path / "no-env-file-here")
     monkeypatch.setenv("GARMIN_PERSONAL_API_KEY", FAKE_GARMIN_KEY)
     assert archive.main(["--dir", str(tmp_path), "--print-schedule"]) == 0
     out = capsys.readouterr().out
@@ -243,6 +244,24 @@ def test_schedule_is_a_valid_launchd_job_without_a_key(archive, tmp_path, monkey
     assert job["ProgramArguments"][1:3] == [str(SCRIPT.resolve()), "--notify"]
     assert job["StartCalendarInterval"] == {"Weekday": 1, "Hour": 9, "Minute": 0}
     assert FAKE_GARMIN_KEY not in out
+
+
+def test_schedule_loads_the_env_file_through_uv(archive, tmp_path, monkeypatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text(f"GARMIN_PERSONAL_API_KEY={FAKE_GARMIN_KEY}", encoding="utf-8")
+    monkeypatch.setattr(archive, "REPOSITORY", tmp_path)
+
+    monkeypatch.setattr(archive.shutil, "which", lambda name: "/somewhere/uv")
+    text = archive.schedule(tmp_path / "archive")
+    arguments = plistlib.loads(text.encode())["ProgramArguments"]
+    assert arguments[0] == "/somewhere/uv"
+    assert arguments[arguments.index("--env-file") + 1] == str(env_file)
+    assert arguments[-4:-1] == [str(SCRIPT.resolve()), "--notify", "--dir"]
+    assert FAKE_GARMIN_KEY not in text
+
+    monkeypatch.setattr(archive.shutil, "which", lambda name: None)
+    with pytest.raises(archive.ArchiveError, match="uv"):
+        archive.schedule(tmp_path / "archive")
 
 
 def test_key_is_read_from_the_keychain_on_macos_only(archive, monkeypatch):
