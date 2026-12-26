@@ -7,7 +7,9 @@ so neither the real client config nor PowerShell is needed.
 from __future__ import annotations
 
 import json
+import os
 import re
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -28,8 +30,11 @@ def _embedded_python(script: str) -> str:
 def register(request, tmp_path):
     path = tmp_path / "config.json"
 
-    def _run(config: dict, garmin_key: str = "") -> tuple[dict, str]:
+    def _run(
+        config: dict, garmin_key: str = "", succeeds: bool = True, mode: int = 0o600
+    ) -> tuple[dict, str]:
         path.write_text(json.dumps(config), encoding="utf-8")
+        path.chmod(mode)
         env = {
             "CONFIG_PATH": str(path),
             "PYTHON_BIN": "/new/python",
@@ -38,11 +43,15 @@ def register(request, tmp_path):
         }
         done = subprocess.run(
             [sys.executable, "-"], input=_embedded_python(request.param),
-            env=env, capture_output=True, text=True, check=True,
+            env=env, capture_output=True, text=True,
         )
-        assert "fake-" not in done.stdout + done.stderr
-        return json.loads(path.read_text(encoding="utf-8")), done.stdout
+        output = done.stdout + done.stderr
+        assert (done.returncode == 0) is succeeds, output
+        assert "fake-" not in output
+        return json.loads(path.read_text(encoding="utf-8")), output
 
+    _run.path = path
+    _run.backup = tmp_path / "config.json.bak"
     return _run
 
 
@@ -95,16 +104,54 @@ def test_new_garmin_key_replaces_the_old_one(register):
     assert env["GARMIN_PERSONAL_API_KEY"] == "fake-garmin-new"
 
 
-def test_wrapper_script_is_kept_and_gets_no_plaintext_keys(register):
-    wrapper = {"command": "/home/me/wrapper.sh"}
-    config, output = register({"mcpServers": {"garmin": wrapper}}, garmin_key="fake-garmin-new")
-    assert config["mcpServers"]["garmin"] == wrapper
+MODULE_ARGS = ["run", "--env-file", ".env", "python", *ARGS]
+
+
+@pytest.mark.parametrize("env", [{}, {"env": {"LANG": "de"}}], ids=["no env", "unrelated env"])
+def test_own_launcher_without_keys_gets_no_plaintext_keys(register, env):
+    entry = {"command": "uv", "args": MODULE_ARGS} | env
+    config, output = register({"mcpServers": {"garmin": entry}}, garmin_key="fake-garmin-new")
+    assert config["mcpServers"]["garmin"] == entry
     assert "INTERVALS_API_KEY, GARMIN_PERSONAL_API_KEY" in output
 
 
-def test_custom_command_with_env_block_gets_updated_keys(register):
-    entry = {"command": "uv", "args": ["run", "server"], "env": {"A": "1"}}
+def test_own_launcher_with_keys_gets_updated_keys(register):
+    env = {"A": "1", "INTERVALS_API_KEY": "fake-old"}
+    entry = {"command": "uv", "args": MODULE_ARGS, "env": env}
     config, _ = register({"mcpServers": {"garmin": entry}})
     assert config["mcpServers"]["garmin"] == entry | {
         "env": {"A": "1", "INTERVALS_API_KEY": "fake-intervals-key"}
     }
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"command": "uvx", "args": ["some-other-garmin-server"], "env": {"GARMIN_EMAIL": "x"}},
+        {"command": "uvx", "args": ["some-other-server"], "env": {"INTERVALS_API_KEY": "x"}},
+        {"command": "/home/me/wrapper.sh"},
+        {"url": "https://example.com/mcp"},
+    ],
+    ids=["foreign server", "foreign server for Intervals.icu", "unknown wrapper", "remote server"],
+)
+def test_keys_never_go_to_an_entry_that_may_be_another_program(register, entry):
+    before = {"mcpServers": {"garmin": entry}}
+    config, output = register(before, garmin_key="fake-garmin-new", succeeds=False)
+    assert config == before
+    assert not register.backup.exists()
+    assert "INTERVALS_API_KEY, GARMIN_PERSONAL_API_KEY" in output
+    assert "rename" in output
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no POSIX permissions")
+def test_files_with_keys_are_readable_by_the_owner_only(register):
+    register({}, mode=0o644)
+    assert stat.S_IMODE(register.path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(register.backup.stat().st_mode) == 0o600
+
+
+def test_config_survives_a_value_that_cannot_be_written(register):
+    # Valid JSON, but the lone surrogate has no UTF-8 encoding.
+    before = {"mcpServers": {}, "title": "\ud800"}
+    config, _ = register(before, succeeds=False)
+    assert config == before
