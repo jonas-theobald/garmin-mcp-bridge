@@ -132,6 +132,72 @@ def test_missing_values_stay_missing_and_real_zeros_count(install_garmin_client)
     assert "hrv_status" not in result["means"]
 
 
+def _stress_day(day: str, **durations: int | None) -> dict:
+    """45,000,000 ms of data, all of it spent at rest, low stress, active or uncategorized."""
+    stress = {
+        "avgLevel": 20,
+        "totalDurationInMillis": 45_000_000,
+        "restDurationInMillis": 36_000_000,
+        "lowStressDurationInMillis": 7_200_000,
+        "activityDurationInMillis": 1_200_000,
+        "uncategorizedDurationInMillis": 600_000,
+    }
+    return {"calendarDate": day, "stress": stress | durations}
+
+
+def _recovery_for(install_garmin_client, *rows: dict) -> dict:
+    empty = httpx.Response(200, json=[])
+    daily = httpx.Response(200, json={"data": list(rows)})
+    install_garmin_client(FakeGarmin(garmin_data(daily=daily, sleep=empty, hrv=empty)))
+    return server.get_recovery("2026-01-01", "2026-01-03")
+
+
+def test_stress_level_garmin_omits_at_zero_is_returned_as_zero(install_garmin_client):
+    result = _recovery_for(
+        install_garmin_client,
+        _stress_day("2026-01-01"),
+        _stress_day("2026-01-02", highStressDurationInMillis=None),
+        _stress_day(
+            "2026-01-03", restDurationInMillis=34_200_000, highStressDurationInMillis=1_800_000
+        ),
+    )
+
+    assert [day["stress_high_min"] for day in result["days"]] == [0, 0, 30]
+    assert [day["stress_medium_min"] for day in result["days"]] == [0, 0, 0]
+    assert result["days"][0]["stress_rest_min"] == 600
+    assert result["means"]["stress_high_min"] == 10
+
+
+@pytest.mark.parametrize(
+    "durations",
+    [
+        {"totalDurationInMillis": 45_000_001},
+        {"totalDurationInMillis": None},
+        {"activityDurationInMillis": None},
+    ],
+    ids=["time unaccounted for", "no total", "other part missing"],
+)
+def test_unexplained_stress_gap_stays_missing(install_garmin_client, durations):
+    result = _recovery_for(install_garmin_client, _stress_day("2026-01-01", **durations))
+
+    assert result["days"][0]["stress_rest_min"] == 600
+    assert "stress_high_min" not in result["days"][0]
+    assert "stress_medium_min" not in result["means"]
+
+
+def test_day_without_any_stress_measurement_gets_no_zeros(install_garmin_client):
+    result = _recovery_for(
+        install_garmin_client,
+        {
+            "calendarDate": "2026-01-01",
+            "stress": {"totalDurationInMillis": 0},
+            "heartRate": {"restingValue": 50},
+        },
+    )
+
+    assert result["days"] == [{"date": "2026-01-01", "resting_hr": 50}]
+
+
 def test_one_failing_endpoint_becomes_a_warning(install_garmin_client):
     install_garmin_client(FakeGarmin(garmin_data(hrv=httpx.Response(500))))
     result = server.get_recovery("2026-01-01", "2026-01-03")

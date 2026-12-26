@@ -60,6 +60,8 @@ puts an invalid header, and with it the key, into some exception messages.
 
 **Missing is not 0.** Garmin omits or nulls what it did not measure. Leave such
 fields out; a real 0 must survive. Filter with `is None`, never by truthiness.
+The one gap that may be filled is a stress level, and only through
+`with_zero_stress`, which proves the 0 from the day's total.
 
 ## Testing
 
@@ -132,6 +134,9 @@ without values.
   promises. `server.py` derives the UTC offset from the local minus the GMT value.
 - Daily summaries include the daily stress and Body Battery figures, so the separate
   endpoints for those are not used.
+- Garmin omits a stress level's duration when it is 0 minutes. The four levels plus
+  activity and uncategorized add up to `totalDurationInMillis` exactly (180 of 180
+  days checked in December 2026).
 - Garmin mentions rate limits but publishes no numbers.
 
 ## Known gaps
