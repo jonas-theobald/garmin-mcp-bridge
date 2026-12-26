@@ -146,9 +146,13 @@ without values.
 
 ## Known gaps
 
-Training Readiness and Garmin's Training Load are in neither API and therefore not
+Training Readiness and Garmin's acute (7-day) load are in neither API and therefore not
 available. Do not add them through the unofficial `python-garminconnect` library: it
 needs the full account credentials and breaks whenever Garmin changes something.
+
+Garmin's load of a single activity does exist, as `activityTrainingLoad` in the activity
+list. No tool returns it: CTL/ATL are built on `icu_training_load`, and the two loads are
+calculated differently, so having both invites mixing them up.
 
 There is no body composition tool. The Personal API has a weight endpoint, but its
 fields and units could not be confirmed: the account used for probing has no scale
