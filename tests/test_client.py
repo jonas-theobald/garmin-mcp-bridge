@@ -10,7 +10,7 @@ import base64
 import httpx
 import pytest
 
-from garmin_mcp_bridge.client import USER_AGENT, IntervalsError
+from garmin_mcp_bridge.client import USER_AGENT, IntervalsClient, IntervalsError
 
 
 def test_uses_basic_auth_with_literal_username_api_key(mock_intervals_client):
@@ -63,3 +63,24 @@ def test_long_retry_after_raises_instead_of_blocking(mock_intervals_client):
 
     with pytest.raises(IntervalsError, match="Rate limited"):
         client.get_athlete()
+
+
+@pytest.mark.parametrize(
+    ("argument", "variable", "expected"),
+    [
+        (None, None, "0"),
+        (None, "", "0"),
+        (None, "i123", "i123"),
+        ("i456", "i123", "i456"),
+    ],
+)
+def test_athlete_id_precedence(monkeypatch, argument, variable, expected):
+    monkeypatch.delenv("INTERVALS_ATHLETE_ID", raising=False)
+    if variable is not None:
+        monkeypatch.setenv("INTERVALS_ATHLETE_ID", variable)
+
+    # Leave the argument out rather than passing None: the default was the bug.
+    arguments = {} if argument is None else {"athlete_id": argument}
+    client = IntervalsClient(api_key="test-placeholder-key", **arguments)
+
+    assert client.athlete_id == expected
