@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""
+Keep a local copy of Garmin's recovery data, one JSON file per day.
+
+    uv run scripts/archive_garmin.py
+
+Stores the records behind get_recovery as Garmin sends them: daily summaries
+(stress, Body Battery, heart rate and more), sleep and HRV. Activities are not
+included. The archive holds health data in plain text and therefore has to live
+outside any Git repository.
+
+The first run goes back one year. Later runs fetch what is new plus the last
+two weeks, because a watch may sync late. Older days are only ever completed,
+never changed, so a problem on Garmin's side cannot damage the archive.
+
+The key comes from GARMIN_PERSONAL_API_KEY or, on macOS, from the Keychain item
+"garmin-personal-api".
+
+    --dir PATH         Target folder. Defaults to ~/GarminArchive.
+    --since DATE       Go back to this day (YYYY-MM-DD) and fill gaps.
+    --notify           Show a macOS notification if the run fails. A backup that
+                       stops unnoticed is worse than none.
+    --print-schedule   Print a launchd job for a weekly run. See the README.
+"""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import json
+import os
+import plistlib
+import subprocess
+import sys
+import tempfile
+from collections.abc import Iterator
+from datetime import date, timedelta
+from pathlib import Path
+from typing import Any
+
+from garmin_mcp_bridge.garmin_client import GarminAuthError, GarminError, GarminPersonalClient
+
+# Section in the day file -> client method.
+SOURCES = {
+    "daily_summary": "get_daily_summaries",
+    "sleep": "get_sleep_summaries",
+    "hrv": "get_hrv_summaries",
+}
+FIRST_RUN_DAYS = 365
+REFRESH_DAYS = 14
+KEYCHAIN_SERVICE = "garmin-personal-api"
+SCHEDULE_LABEL = "garmin-mcp-bridge.archive"
+
+
+class ArchiveError(RuntimeError):
+    """A local problem that stops the run. Messages contain no health data."""
+
+
+# ---------------------------------------------------------------------- storage
+
+
+def check_location(root: Path) -> None:
+    for folder in (root, *root.parents):
+        if (folder / ".git").exists():
+            raise ArchiveError(
+                f"{root} is inside the Git repository {folder}. Health data must not end "
+                "up in a commit; choose another folder with --dir."
+            )
+
+
+def day_files(root: Path) -> list[Path]:
+    return sorted(root.glob("[0-9][0-9][0-9][0-9]/????-??-??.json"))
+
+
+def read_day(path: Path) -> dict:
+    try:
+        content = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except ValueError:
+        content = None
+    if not isinstance(content, dict):
+        raise ArchiveError(f"{path} is damaged. Restore it from a backup or move it away.")
+    return content
+
+
+def write_day(path: Path, content: dict) -> None:
+    """Write atomically, so an interrupted run leaves the old file intact."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # mkstemp creates the file readable by the owner only.
+    handle, temporary = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            json.dump(content, stream, indent=1, sort_keys=True, ensure_ascii=False)
+        os.replace(temporary, path)
+    except BaseException:
+        os.unlink(temporary)
+        raise
+
+
+def count_values(value: Any) -> int:
+    if isinstance(value, dict):
+        return sum(count_values(v) for v in value.values())
+    if isinstance(value, list):
+        return sum(count_values(v) for v in value)
+    return value is not None
+
+
+def store(root: Path, source: str, record: dict, frozen_before: date) -> str:
+    """Merge one record into its day file. Returns "new", "updated" or "kept"."""
+    # Parsed because it becomes part of a path.
+    day = date.fromisoformat(record["calendarDate"])
+    path = root / f"{day:%Y}" / f"{day.isoformat()}.json"
+    content = read_day(path)
+    old = content.get(source)
+    if old is not None and (
+        day < frozen_before or old == record or count_values(record) < count_values(old)
+    ):
+        return "kept"
+    write_day(path, {**content, "date": day.isoformat(), source: record})
+    return "new" if old is None else "updated"
+
+
+# -------------------------------------------------------------------------- run
+
+
+def last_archived(root: Path) -> dict[str, date]:
+    """Latest day per source. One source may have failed while others worked."""
+    latest: dict[str, date] = {}
+    for path in reversed(day_files(root)):
+        for source in SOURCES.keys() & read_day(path).keys():
+            latest.setdefault(source, date.fromisoformat(path.stem))
+        if len(latest) == len(SOURCES):
+            break
+    return latest
+
+
+def archive(
+    api: GarminPersonalClient, root: Path, today: date, since: date | None = None
+) -> Iterator[tuple[bool, str]]:
+    """Update the archive. Yields (succeeded, message) per source."""
+    # Today is still changing; the next run picks it up.
+    end = today - timedelta(days=1)
+    refresh_from = today - timedelta(days=REFRESH_DAYS)
+    latest = last_archived(root)
+    for source, method in SOURCES.items():
+        if since:
+            start = since
+        elif source in latest:
+            start = min(latest[source], refresh_from)
+        else:
+            start = today - timedelta(days=FIRST_RUN_DAYS)
+        try:
+            records = getattr(api, method)(start.isoformat(), end.isoformat())
+        except GarminAuthError:
+            raise
+        except GarminError as exc:
+            yield False, f"{source}: {exc}"
+            continue
+        results = [store(root, source, record, refresh_from) for record in records]
+        yield True, (
+            f"{source}: {len(records)} days since {start}, "
+            f"{results.count('new')} new, {results.count('updated')} updated"
+        )
+
+
+def find_key() -> str | None:
+    key = os.environ.get("GARMIN_PERSONAL_API_KEY", "").strip()
+    if key or sys.platform != "darwin":
+        return key or None
+    found = subprocess.run(
+        ["/usr/bin/security", "find-generic-password",
+         "-a", getpass.getuser(), "-s", KEYCHAIN_SERVICE, "-w"],
+        capture_output=True, text=True, check=False,
+    )
+    return found.stdout.strip() or None
+
+
+def notify(message: str) -> None:
+    if sys.platform != "darwin":
+        return
+    # Passed as an argument, so the text cannot be read as AppleScript.
+    subprocess.run(
+        ["/usr/bin/osascript",
+         "-e", "on run argv",
+         "-e", 'display notification (item 1 of argv) with title "Garmin archive"',
+         "-e", "end run",
+         message],
+        check=False, capture_output=True,
+    )
+
+
+def schedule(root: Path) -> str:
+    """A launchd job for Mondays at 9. A Mac asleep at that time catches up on waking."""
+    log = str(root / "archive.log")
+    return plistlib.dumps({
+        "Label": SCHEDULE_LABEL,
+        "ProgramArguments": [
+            sys.executable, str(Path(__file__).resolve()), "--notify", "--dir", str(root),
+        ],
+        "StartCalendarInterval": {"Weekday": 1, "Hour": 9, "Minute": 0},
+        "StandardOutPath": log,
+        "StandardErrorPath": log,
+    }).decode()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Keep a local copy of Garmin's recovery data.")
+    # Not in ~/Documents: macOS blocks scheduled jobs there, and it may be in iCloud.
+    parser.add_argument("--dir", type=Path, default=Path.home() / "GarminArchive")
+    parser.add_argument("--since", type=date.fromisoformat)
+    parser.add_argument("--notify", action="store_true")
+    parser.add_argument("--print-schedule", action="store_true")
+    args = parser.parse_args(argv)
+    root = args.dir.expanduser().resolve()
+
+    failures = []
+    try:
+        check_location(root)
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if args.print_schedule:
+            print(schedule(root))
+            return 0
+        api = GarminPersonalClient(api_key=find_key())
+        print(f"{date.today()}  {root}")
+        for succeeded, message in archive(api, root, date.today(), args.since):
+            print(f"  {'ok   ' if succeeded else 'FAIL '} {message}")
+            if not succeeded:
+                failures.append(message)
+        api.close()
+    except (ArchiveError, GarminError, OSError) as exc:
+        print(f"  FAIL  {exc}")
+        failures.append(str(exc))
+    if failures and args.notify:
+        notify(failures[0])
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

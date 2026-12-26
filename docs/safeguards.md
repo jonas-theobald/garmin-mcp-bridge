@@ -14,6 +14,9 @@ that a row names, run that check. If you find a new way to break things, add a r
 | Activities stop reaching Intervals.icu, so CTL/ATL are too low without any error | `check_connection` compares the last 30 days with Garmin's list; `selftest.py` reports `WARN activity sync`; `test_garmin_tools.py` tests the comparison | every call; before a release; every PR |
 | The Garmin key expires | Garmin's email a week before; `check_connection` | when it happens |
 | Garmin is down or the key is missing | `test_garmin_tools.py`: Intervals.icu tools and the other sources keep working | every PR |
+| The local archive loses or overwrites good data | `test_archive_garmin.py`: old days are frozen, a record is never replaced by an emptier one, writes are atomic | every PR |
+| The local archive stops without anyone noticing | a failed scheduled run shows a notification; `test_archive_garmin.py` | every run |
+| The local archive is committed | the script refuses folders inside a Git repository | every run |
 | Re-running an installer damages the client config | `test_installers.py`, plus a syntax check of both scripts in CI | every PR |
 | It only works on the maintainer's machine | CI on Linux and Windows, oldest and newest supported Python | every PR |
 | A new release of a dependency breaks the server | `uv.lock` pins versions for users; a weekly CI run tests the newest ones | weekly |
