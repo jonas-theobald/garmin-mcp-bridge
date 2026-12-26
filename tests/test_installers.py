@@ -35,7 +35,8 @@ def register(request, tmp_path):
     ) -> tuple[dict, str]:
         path.write_text(json.dumps(config), encoding="utf-8")
         path.chmod(mode)
-        env = {
+        # Python does not start on Windows without the system's own variables.
+        env = os.environ | {
             "CONFIG_PATH": str(path),
             "PYTHON_BIN": "/new/python",
             "API_KEY": "fake-intervals-key",
