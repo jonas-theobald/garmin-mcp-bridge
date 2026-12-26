@@ -6,10 +6,13 @@ No network access — every request is served by httpx.MockTransport.
 from __future__ import annotations
 
 import base64
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 
 import httpx
 import pytest
 
+from garmin_mcp_bridge import client as client_module
 from garmin_mcp_bridge.client import USER_AGENT, IntervalsClient, IntervalsError
 
 
@@ -84,3 +87,26 @@ def test_athlete_id_precedence(monkeypatch, argument, variable, expected):
     client = IntervalsClient(api_key="test-placeholder-key", **arguments)
 
     assert client.athlete_id == expected
+
+
+def test_retry_after_as_http_date_is_understood(mock_intervals_client):
+    later = format_datetime(datetime.now(timezone.utc) + timedelta(minutes=10), usegmt=True)
+    client = mock_intervals_client(
+        lambda request: httpx.Response(429, headers={"Retry-After": later})
+    )
+    with pytest.raises(IntervalsError, match="Rate limited"):
+        client.get_athlete()
+
+
+@pytest.mark.parametrize(
+    ("header", "wait"),
+    [("3", 3), (None, 5), ("soon", 5), ("Wed, 21 Oct 2015 07:28:00 GMT", 0)],
+)
+def test_short_throttle_is_waited_out_once(mock_intervals_client, monkeypatch, header, wait):
+    waits = []
+    monkeypatch.setattr(client_module.time, "sleep", waits.append)
+    headers = {} if header is None else {"Retry-After": header}
+    responses = iter([httpx.Response(429, headers=headers), httpx.Response(200, json={"id": "i1"})])
+
+    assert mock_intervals_client(lambda request: next(responses)).get_athlete() == {"id": "i1"}
+    assert waits == [wait]
