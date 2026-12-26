@@ -1,24 +1,30 @@
 """
-MCP server exposing Intervals.icu training data to Claude.
+MCP server exposing Garmin training data to Claude.
+
+Activities, streams, zones, CTL/ATL and the calendar come from Intervals.icu.
+Recovery data comes from Garmin's own Personal API and is optional: without a
+Garmin key only the recovery tools report an error.
 
 Transport is stdio: Claude Desktop launches this file as a subprocess. All
-domain logic lives in client.py, so swapping in an HTTP transport later means
-replacing only the final ``mcp.run()`` call.
+domain logic lives in client.py and garmin_client.py, so swapping in an HTTP
+transport later means replacing only the final ``mcp.run()`` call.
 """
 
 from __future__ import annotations
 
 import os
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 
 from .client import IntervalsClient, summarize_stream
+from .garmin_client import GarminAuthError, GarminError, GarminPersonalClient
 
 mcp = FastMCP("intervals-icu")
 
 _client: IntervalsClient | None = None
+_garmin_client: GarminPersonalClient | None = None
 
 
 def client() -> IntervalsClient:
@@ -27,6 +33,14 @@ def client() -> IntervalsClient:
     if _client is None:
         _client = IntervalsClient()
     return _client
+
+
+def garmin_client() -> GarminPersonalClient:
+    """Lazily construct the Garmin client; raises if no Garmin key is set."""
+    global _garmin_client
+    if _garmin_client is None:
+        _garmin_client = GarminPersonalClient()
+    return _garmin_client
 
 
 def _default_range(days: int) -> tuple[str, str]:
@@ -54,8 +68,76 @@ _WELLNESS_FIELDS = [
 ]
 
 
+# Output field -> (path in Garmin's record, divisor). Garmin reports stress
+# durations in milliseconds and sleep in seconds.
+_RECOVERY_DAILY_FIELDS = {
+    "stress_avg": (("stress", "avgLevel"), None),
+    "stress_max": (("stress", "maxLevel"), None),
+    "stress_rest_min": (("stress", "restDurationInMillis"), 60_000),
+    "stress_low_min": (("stress", "lowStressDurationInMillis"), 60_000),
+    "stress_medium_min": (("stress", "mediumStressDurationInMillis"), 60_000),
+    "stress_high_min": (("stress", "highStressDurationInMillis"), 60_000),
+    "body_battery_charged": (("bodyBattery", "chargedValue"), None),
+    "body_battery_drained": (("bodyBattery", "drainedValue"), None),
+    "body_battery_high": (("bodyBattery", "maxValue"), None),
+    "body_battery_low": (("bodyBattery", "minValue"), None),
+    "resting_hr": (("heartRate", "restingValue"), None),
+}
+_RECOVERY_HRV_FIELDS = {
+    "hrv_last_night_ms": (("lastNightAvg",), None),
+    "hrv_weekly_ms": (("weeklyAvg",), None),
+    "hrv_status": (("status",), None),
+}
+_RECOVERY_SLEEP_FIELDS = {
+    "sleep_h": (("sleepTimeSeconds",), 3600),
+    "sleep_score": (("sleepScores", "overall", "value"), None),
+}
+
+_SLEEP_STAGE_FIELDS = {
+    "deep_min": (("deepSleepSeconds",), 60),
+    "light_min": (("lightSleepSeconds",), 60),
+    "rem_min": (("remSleepSeconds",), 60),
+    "awake_min": (("awakeSleepSeconds",), 60),
+    "unmeasurable_min": (("unmeasurableSleepSeconds",), 60),
+}
+# Only the stage components carry a value and a usable optimal range; Garmin
+# rates duration, awakenings, restlessness and stress by qualifier alone.
+_SLEEP_SCORE_FIELDS = {
+    "overall": (("overall", "value"), None),
+    "qualifier": (("overall", "qualifierKey"), None),
+    "duration_qualifier": (("totalDuration", "qualifierKey"), None),
+    "awakenings_qualifier": (("awakeCount", "qualifierKey"), None),
+    "restlessness_qualifier": (("restlessness", "qualifierKey"), None),
+    "stress_qualifier": (("stress", "qualifierKey"), None),
+    "deep_percent": (("deepPercentage", "value"), None),
+    "deep_percent_optimal_min": (("deepPercentage", "optimalStart"), None),
+    "deep_percent_optimal_max": (("deepPercentage", "optimalEnd"), None),
+    "deep_qualifier": (("deepPercentage", "qualifierKey"), None),
+    "light_percent": (("lightPercentage", "value"), None),
+    "light_percent_optimal_min": (("lightPercentage", "optimalStart"), None),
+    "light_percent_optimal_max": (("lightPercentage", "optimalEnd"), None),
+    "light_qualifier": (("lightPercentage", "qualifierKey"), None),
+    "rem_percent": (("remPercentage", "value"), None),
+    "rem_percent_optimal_min": (("remPercentage", "optimalStart"), None),
+    "rem_percent_optimal_max": (("remPercentage", "optimalEnd"), None),
+    "rem_qualifier": (("remPercentage", "qualifierKey"), None),
+}
+
+
 def _pick(record: dict, fields: list[str]) -> dict:
     return {k: record[k] for k in fields if record.get(k) is not None}
+
+
+def _extract(record: dict, fields: dict[str, tuple[tuple[str, ...], int | None]]) -> dict:
+    """Flatten allowlisted nested fields. Missing stays missing, 0 stays 0."""
+    out = {}
+    for name, (path, divisor) in fields.items():
+        value: Any = record
+        for key in path:
+            value = value.get(key) if isinstance(value, dict) else None
+        if value is not None:
+            out[name] = round(value / divisor, 2) if divisor else value
+    return out
 
 
 # ------------------------------------------------------------------ read tools
@@ -251,6 +333,142 @@ def list_planned_workouts(
     }
 
 
+# ------------------------------------------- recovery tools (Garmin Personal API)
+
+
+@mcp.tool()
+def get_recovery(
+    oldest: str | None = None,
+    newest: str | None = None,
+    days_back: int = 14,
+) -> dict:
+    """Get daily recovery data from Garmin: stress, Body Battery, HRV, sleep.
+
+    Source: Garmin's official Personal API, not Intervals.icu. Needs the
+    optional GARMIN_PERSONAL_API_KEY. This is the only source here for Garmin's
+    stress score and Body Battery. For CTL/ATL, weight and subjective wellness
+    use get_wellness. HRV here and in get_wellness should match, since both
+    originate from the watch; they are not two independent measurements.
+
+    Args:
+        oldest: Start date YYYY-MM-DD. Defaults to ``days_back`` before today.
+        newest: End date YYYY-MM-DD (inclusive). Defaults to today.
+        days_back: Used only when explicit dates are omitted.
+
+    Fields per day:
+        stress_avg, stress_max: Garmin stress level, 0-100.
+        stress_rest_min, stress_low_min, stress_medium_min, stress_high_min:
+            minutes spent at each level.
+        body_battery_charged, body_battery_drained: points gained and lost.
+        body_battery_high, body_battery_low: highest and lowest level, 5-100.
+        resting_hr: bpm.
+        hrv_last_night_ms, hrv_weekly_ms: overnight average and 7-day average
+            in milliseconds. hrv_status: Garmin's rating, e.g. BALANCED.
+        sleep_h: hours asleep without naps. sleep_score: 0-100.
+
+    A field that is absent was not reported by Garmin; it does not mean 0.
+    Days without any data are left out. Values for today are still changing,
+    and ``means`` includes them. If one of Garmin's endpoints fails, the rest
+    is returned and ``warnings`` names what is missing.
+    """
+    if not oldest or not newest:
+        default_oldest, default_newest = _default_range(days_back)
+        oldest = oldest or default_oldest
+        newest = newest or default_newest
+
+    api = garmin_client()
+    sources = [
+        ("stress, Body Battery and resting HR", api.get_daily_summaries, _RECOVERY_DAILY_FIELDS),
+        ("HRV", api.get_hrv_summaries, _RECOVERY_HRV_FIELDS),
+        ("sleep", api.get_sleep_summaries, _RECOVERY_SLEEP_FIELDS),
+    ]
+    days: dict[str, dict] = {}
+    warnings = []
+    for label, fetch, fields in sources:
+        try:
+            records = fetch(oldest, newest)
+        except GarminAuthError:
+            raise
+        except GarminError as exc:
+            warnings.append(f"No {label}: {exc}")
+            continue
+        for record in records:
+            values = _extract(record, fields)
+            if values:
+                days.setdefault(record["calendarDate"], {}).update(values)
+
+    if len(warnings) == len(sources):
+        raise GarminError(" ".join(warnings))
+
+    rows = [{"date": day, **days[day]} for day in sorted(days)]
+    means = {}
+    for _, _, fields in sources:
+        for name in fields:
+            values = [r[name] for r in rows if isinstance(r.get(name), (int, float))]
+            if values:
+                means[name] = round(sum(values) / len(values), 2)
+
+    result = {
+        "range": {"oldest": oldest, "newest": newest},
+        "count": len(rows),
+        "means": means,
+        "days": rows,
+    }
+    if warnings:
+        result["warnings"] = warnings
+    return result
+
+
+def _sleep_time(record: dict, edge: str) -> str | None:
+    """Local time with UTC offset for ``edge`` ("Start" or "End") of the night.
+
+    Garmin sends both as epoch milliseconds, the local one shifted by the UTC
+    offset. The difference is that offset.
+    """
+    utc_ms = record.get(f"sleep{edge}TimestampGMT")
+    local_ms = record.get(f"sleep{edge}TimestampLocal")
+    if utc_ms is None or local_ms is None:
+        return None
+    offset = timezone(timedelta(milliseconds=local_ms - utc_ms))
+    return datetime.fromtimestamp(utc_ms / 1000, offset).isoformat(timespec="minutes")
+
+
+@mcp.tool()
+def get_sleep_detail(date: str) -> dict:
+    """Get one night in detail: sleep stages, score and timing.
+
+    Source: Garmin's official Personal API, not Intervals.icu. Needs the
+    optional GARMIN_PERSONAL_API_KEY. For several nights use get_recovery.
+
+    Args:
+        date: YYYY-MM-DD. Garmin files a night under the day of waking up.
+
+    Returns ``start`` and ``end`` in local time with UTC offset, ``sleep_h`` as
+    hours asleep without naps, ``nap_min``, ``awakenings`` as a count,
+    ``stages`` in minutes, and ``score``: overall 0-100 plus what went into it.
+    Qualifiers are POOR, FAIR, GOOD or EXCELLENT. Deep, light and REM sleep are
+    also given in percent of the night with Garmin's optimal range. A field
+    that is absent was not reported by Garmin; it does not mean 0.
+    """
+    record = garmin_client().get_sleep(date)
+    if record.get("sleepTimeSeconds") is None:
+        return {"date": date, "note": "Garmin has no recorded sleep for this date."}
+
+    result = {
+        "date": date,
+        "start": _sleep_time(record, "Start"),
+        "end": _sleep_time(record, "End"),
+        **_extract(record, {
+            "sleep_h": (("sleepTimeSeconds",), 3600),
+            "nap_min": (("napTimeSeconds",), 60),
+            "awakenings": (("awakeCount",), None),
+        }),
+        "stages": _extract(record, _SLEEP_STAGE_FIELDS),
+        "score": _extract(record.get("sleepScores") or {}, _SLEEP_SCORE_FIELDS),
+    }
+    return {k: v for k, v in result.items() if v is not None and v != {}}
+
+
 # ----------------------------------------------------------------- write tools
 
 
@@ -356,7 +574,13 @@ def delete_planned_workout(event_id: int) -> dict:
 
 @mcp.tool()
 def check_connection() -> dict:
-    """Verify the API key works and report rate limit headroom."""
+    """Verify the API key works and report rate limit headroom.
+
+    ``garmin_personal_api`` reports on the optional second source separately:
+    ``configured`` is false if no Garmin key is set, which is a valid setup
+    that only disables the recovery tools. ``ok`` at the top level refers to
+    Intervals.icu alone.
+    """
     athlete = client().get_athlete()
     limit = client().rate_limit
     return {
@@ -365,7 +589,24 @@ def check_connection() -> dict:
         "name": athlete.get("name"),
         "rate_limit_remaining_15min": limit.window_remaining,
         "rate_limit_remaining_day": limit.daily_remaining,
+        "garmin_personal_api": _garmin_status(),
     }
+
+
+def _garmin_status() -> dict:
+    """Never raises: a Garmin problem must not hide the Intervals.icu result."""
+    if not os.environ.get("GARMIN_PERSONAL_API_KEY", "").strip():
+        return {"configured": False, "ok": False}
+    today = date.today().isoformat()
+    try:
+        garmin_client().get_daily_summaries(today, today)
+    except GarminError as exc:
+        return {"configured": True, "ok": False, "error": str(exc)}
+    except Exception as exc:
+        # Only the class name: an unforeseen message could quote the key.
+        error = f"Unexpected {type(exc).__name__} while calling Garmin."
+        return {"configured": True, "ok": False, "error": error}
+    return {"configured": True, "ok": True}
 
 
 def main() -> None:
