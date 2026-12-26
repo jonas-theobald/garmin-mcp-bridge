@@ -139,3 +139,9 @@ without values.
 Training Readiness and Garmin's Training Load are in neither API and therefore not
 available. Do not add them through the unofficial `python-garminconnect` library: it
 needs the full account credentials and breaks whenever Garmin changes something.
+
+There is no body composition tool. The Personal API has a weight endpoint, but its
+fields and units could not be confirmed: the account used for probing has no scale
+connected to Garmin. Weight comes from `get_wellness`. Run
+`scripts/probe_garmin.py --only weight --hints` on an account with weigh-ins before
+adding one.
