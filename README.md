@@ -284,6 +284,22 @@ If you get `false`, open the workout in the Intervals.icu web app and save it �
 
 The installer writes your API key in plain text into the client config. That is normal for MCP servers, but if you would rather not:
 
+**`.env` file** (all platforms) — one place for the client, the selftest and the scripts. Still plain text, but ignored by Git and separate from the config. Create it as shown under [Manual install](#manual-install), run `chmod 600 .env`, and let uv load it:
+
+```json
+"garmin": {
+  "command": "/absolute/path/to/uv",
+  "args": [
+    "run", "--no-sync",
+    "--project", "/absolute/path/to/garmin-mcp-bridge",
+    "--env-file", "/absolute/path/to/garmin-mcp-bridge/.env",
+    "python", "-m", "garmin_mcp_bridge.server"
+  ]
+}
+```
+
+`which uv` prints the first path. Running the installer again leaves such an entry alone.
+
 **macOS** — store it in the Keychain:
 
 ```bash
