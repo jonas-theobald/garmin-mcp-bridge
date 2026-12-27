@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import logging
 import os
 import plistlib
 import re
@@ -13,7 +14,9 @@ from pathlib import Path
 
 import httpx
 import pytest
-from conftest import FAKE_GARMIN_KEY, FakeGarmin
+from conftest import FAKE_API_KEY, FAKE_GARMIN_KEY, FakeGarmin
+
+from garmin_mcp_bridge.client import IntervalsClient
 
 SCRIPT = Path(__file__).parent.parent / "scripts" / "archive_garmin.py"
 TODAY = date(2026, 6, 30)
@@ -212,6 +215,7 @@ def command(archive, garmin, garmin_client_for, tmp_path, monkeypatch):
         monkeypatch.setattr(archive, "GarminPersonalClient", lambda api_key: api)
         return archive.main(["--dir", str(tmp_path / "archive"), *options]), notified
 
+    _command.notified = notified
     return _command
 
 
@@ -233,6 +237,89 @@ def test_single_failing_source_fails_the_run(command, garmin):
     garmin.down = {"sleep"}
     code, notified = command("--notify", "--since", "2026-06-01")
     assert code == 1 and "sleep" in notified[0]
+
+
+# --------------------------------------------------------------- activity sync
+
+
+@pytest.fixture
+def synced(archive, command, garmin, garmin_client_for, monkeypatch):
+    """Run main() with two recorded activities, of which ``arrived`` were synced."""
+    start = date.today() - timedelta(days=3)
+    recorded = [
+        {"activityId": number, "startTimeLocal": f"{start - timedelta(days=number)} 08:00:00",
+         "endTimeGMT": f"{start - timedelta(days=number)} 09:00:00",
+         "activityType": {"typeKey": "running"}}
+        for number in (1, 2)
+    ]
+    monkeypatch.setenv("INTERVALS_API_KEY", FAKE_API_KEY)
+
+    def _synced(arrived: list[int], status: int = 200) -> tuple[int, list[str]]:
+        def intervals(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(status, json=[{"external_id": str(n)} for n in arrived])
+
+        def garmin_api(request: httpx.Request) -> httpx.Response:
+            if "activities" in request.url.path:
+                return httpx.Response(200, json=recorded)
+            return garmin(request)
+
+        monkeypatch.setattr(archive, "IntervalsClient", lambda: IntervalsClient(
+            api_key=FAKE_API_KEY, transport=httpx.MockTransport(intervals)))
+        return command("--notify", "--since", "2026-06-01", handler=FakeGarmin(garmin_api))
+
+    _synced.latest = str(start - timedelta(days=1))
+    return _synced
+
+
+def test_no_notification_if_all_activities_arrived(synced, capsys):
+    assert synced([1, 2]) == (0, [])
+    assert "2 activities in 30 days, none missing" in capsys.readouterr().out
+
+
+def test_requests_are_not_logged(synced, caplog):
+    caplog.set_level(logging.INFO)
+    synced([1, 2])
+    assert [r for r in caplog.records if r.name == "httpx"] == []
+
+
+def test_missing_activities_are_notified_without_failing_the_archive(synced, capsys):
+    code, notified = synced([])
+    assert code == 0
+    assert len(notified) == 1
+    assert "2 of 2 activities" in notified[0] and f"latest from {synced.latest}" in notified[0]
+    assert "WARN" in capsys.readouterr().out
+
+
+def test_a_failing_source_does_not_hide_missing_activities(synced, garmin):
+    garmin.down = {"sleep"}
+    code, notified = synced([1])
+    assert code == 1
+    assert "sleep" in notified[0] and "1 of 2 activities" in notified[1]
+
+
+def test_a_sync_check_that_cannot_run_is_no_silent_success(synced, capsys):
+    code, notified = synced([], status=401)
+    assert code == 1
+    assert len(notified) == 1 and "INTERVALS_API_KEY" in notified[0]
+    assert FAKE_API_KEY not in capsys.readouterr().out
+
+
+def test_without_an_intervals_key_the_check_is_skipped(command, capsys):
+    assert command("--notify", "--since", "2026-06-01") == (0, [])
+    assert "skip  activity sync" in capsys.readouterr().out
+
+
+def test_an_unforeseen_error_is_notified_too(archive, command, monkeypatch):
+    def broken(*args):
+        raise KeyError("private detail")
+
+    monkeypatch.setattr(archive, "archive", broken)
+    with pytest.raises(KeyError):
+        command("--notify")
+    assert command.notified == ["The archive run stopped with an unexpected KeyError."]
+
+
+# -------------------------------------------------------------------- schedule
 
 
 def test_schedule_is_a_valid_launchd_job_without_a_key(archive, tmp_path, monkeypatch, capsys):

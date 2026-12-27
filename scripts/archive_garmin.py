@@ -13,14 +13,19 @@ The first run goes back one year. Later runs fetch what is new plus the last
 two weeks, because a watch may sync late. Older days are only ever completed,
 never changed, so a problem on Garmin's side cannot damage the archive.
 
+If INTERVALS_API_KEY is set, the run also checks whether the activities of the
+last 30 days reached Intervals.icu. That sync can stop without any error, and
+check_connection only tells those who ask.
+
 The key comes from GARMIN_PERSONAL_API_KEY or, on macOS, from the Keychain item
 "garmin-personal-api". The scheduled job loads the repository's .env if there is
 one.
 
     --dir PATH         Target folder. Defaults to ~/GarminArchive.
     --since DATE       Go back to this day (YYYY-MM-DD) and fill gaps.
-    --notify           Show a macOS notification if the run fails. A backup that
-                       stops unnoticed is worse than none.
+    --notify           Show a macOS notification if the run fails or activities
+                       are missing. A backup that stops unnoticed is worse than
+                       none.
     --print-schedule   Print a launchd job for a weekly run. See the README.
 """
 
@@ -29,6 +34,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
+import logging
 import os
 import plistlib
 import shutil
@@ -40,7 +46,9 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
+from garmin_mcp_bridge.client import IntervalsClient, IntervalsError
 from garmin_mcp_bridge.garmin_client import GarminAuthError, GarminError, GarminPersonalClient
+from garmin_mcp_bridge.server import activity_sync
 
 # Section in the day file -> client method.
 SOURCES = {
@@ -167,6 +175,28 @@ def archive(
         )
 
 
+def check_sync(garmin: GarminPersonalClient) -> tuple[str, str]:
+    """Did the recent activities reach Intervals.icu? Returns (status, message)."""
+    if not os.environ.get("INTERVALS_API_KEY", "").strip():
+        return "skip", "activity sync: INTERVALS_API_KEY is not set"
+    intervals = IntervalsClient()
+    try:
+        sync = activity_sync(intervals, garmin)
+    finally:
+        intervals.close()
+    if not sync["missing_count"]:
+        return "ok", (
+            f"activity sync: {sync['garmin_activities']} activities in "
+            f"{sync['days']} days, none missing"
+        )
+    latest = max(a["start_date_local"] for a in sync["missing"])[:10]
+    return "WARN", (
+        f"{sync['missing_count']} of {sync['garmin_activities']} activities of the last "
+        f"{sync['days']} days did not reach Intervals.icu, the latest from {latest}. "
+        "check_connection names them and says what to do."
+    )
+
+
 def find_key() -> str | None:
     key = os.environ.get("GARMIN_PERSONAL_API_KEY", "").strip()
     if key or sys.platform != "darwin":
@@ -186,7 +216,7 @@ def notify(message: str) -> None:
     subprocess.run(
         ["/usr/bin/osascript",
          "-e", "on run argv",
-         "-e", 'display notification (item 1 of argv) with title "Garmin archive"',
+         "-e", 'display notification (item 1 of argv) with title "Garmin MCP bridge"',
          "-e", "end run",
          message],
         check=False, capture_output=True,
@@ -225,8 +255,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--print-schedule", action="store_true")
     args = parser.parse_args(argv)
     root = args.dir.expanduser().resolve()
+    # Importing the MCP server turns on a log line per request, which would bury
+    # the few lines that matter in archive.log.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
 
     failures = []
+    alerts = []
     try:
         check_location(root)
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -239,12 +273,23 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  {'ok   ' if succeeded else 'FAIL '} {message}")
             if not succeeded:
                 failures.append(message)
+        status, message = check_sync(api)
+        print(f"  {status:5} {message}")
+        if status == "WARN":
+            # The archive itself is complete, so this is no failed run.
+            alerts.append(message)
         api.close()
-    except (ArchiveError, GarminError, OSError) as exc:
+    except (ArchiveError, GarminError, IntervalsError, OSError) as exc:
         print(f"  FAIL  {exc}")
         failures.append(str(exc))
-    if failures and args.notify:
-        notify(failures[0])
+    except Exception as exc:
+        # The log needs the traceback, but nobody reads it without a notification.
+        if args.notify:
+            notify(f"The archive run stopped with an unexpected {type(exc).__name__}.")
+        raise
+    if args.notify:
+        for message in failures[:1] + alerts:
+            notify(message)
     return 1 if failures else 0
 
 

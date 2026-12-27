@@ -28,7 +28,8 @@ tests/              Offline unit tests on httpx.MockTransport.
 selftest.py         End-to-end check against the live APIs.
 scripts/            install.sh (macOS/Linux), install.ps1 (Windows),
                     probe_garmin.py (structure and range limits of Garmin's API),
-                    archive_garmin.py (local copy of the raw recovery data)
+                    archive_garmin.py (local copy of the raw recovery data,
+                    weekly check of the activity sync)
 ```
 
 The separation is deliberate: the clients must stay transport-agnostic so the

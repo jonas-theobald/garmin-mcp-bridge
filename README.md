@@ -276,7 +276,7 @@ If you get `false`, open the workout in the Intervals.icu web app and save it â€
 
 **Zero activities.** The backfill has not run â€” see step 3. Wellness and activities backfill separately.
 
-**Recent activities are missing.** The activity sync can stop while wellness data keeps arriving. Nothing fails then, but totals and CTL/ATL are too low. With a Garmin key, `check_connection` compares the last 30 days of both sources and names what is missing under `activity_sync`, so ask for it at the start of a coaching session. To fill the gap, use **Download old data**. If new activities do not arrive either, disconnect on both sides and reconnect. [Step 3](#3-run-the-backfill) describes both.
+**Recent activities are missing.** The activity sync can stop while wellness data keeps arriving. Nothing fails then, but totals and CTL/ATL are too low. With a Garmin key, `check_connection` compares the last 30 days of both sources and names what is missing under `activity_sync`, so ask for it at the start of a coaching session. The [weekly archive job](#keeping-your-own-copy) checks the same on its own. To fill the gap, use **Download old data**. If new activities do not arrive either, disconnect on both sides and reconnect. [Step 3](#3-run-the-backfill) describes both.
 
 **Sporadic 403s.** Intervals.icu sits behind Cloudflare, which challenges default library user agents. The client sends a browser-like `User-Agent` for this reason; do not remove it.
 
@@ -344,7 +344,7 @@ launchctl kickstart gui/$(id -u)/garmin-mcp-bridge.archive   # first run now
 cat ~/GarminArchive/archive.log
 ```
 
-It runs on Mondays at 9 and shows a notification if something fails, for example an expired key. To remove it: `launchctl bootout gui/$(id -u)/garmin-mcp-bridge.archive` and delete the file.
+It runs on Mondays at 9 and shows a notification if something fails, for example an expired key. If `.env` also contains `INTERVALS_API_KEY`, the job checks the activity sync as well and notifies you about activities of the last 30 days that did not reach Intervals.icu. To remove the job: `launchctl bootout gui/$(id -u)/garmin-mcp-bridge.archive` and delete the file.
 
 For your complete history including activity files, request an export from [Garmin's data management page](https://www.garmin.com/account/datamanagement/).
 
