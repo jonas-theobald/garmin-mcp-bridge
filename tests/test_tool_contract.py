@@ -32,6 +32,7 @@ SIGNATURES = {
         "(oldest: 'str | None' = None, newest: 'str | None' = None, "
         "days_back: 'int' = 14) -> 'dict'"
     ),
+    "compare_to_baseline": "(newest: 'str | None' = None) -> 'dict'",
     "list_planned_workouts": (
         "(oldest: 'str | None' = None, newest: 'str | None' = None, "
         "days_ahead: 'int' = 14) -> 'dict'"

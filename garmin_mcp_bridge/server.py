@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 from datetime import date, datetime, timedelta, timezone
+from statistics import mean, stdev
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
@@ -67,6 +68,23 @@ _WELLNESS_FIELDS = [
     "mood", "motivation", "injury", "steps", "ctl", "atl", "rampRate",
     "vo2max", "respiration", "spO2",
 ]
+
+# compare_to_baseline: output field -> (path in the wellness record, divisor).
+_BASELINE_FIELDS = {
+    "hrv_ms": (("hrv",), None),
+    "resting_hr": (("restingHR",), None),
+    "sleep_h": (("sleepSecs",), 3600),
+    "sleep_score": (("sleepScore",), None),
+}
+_RECENT_DAYS = 7
+_BASELINE_DAYS = 60
+# With fewer values than this, a mean or a spread says too little to judge by.
+_RECENT_MIN_VALUES = 3
+_BASELINE_MIN_VALUES = 20
+# In standard deviations of the daily values. Half a deviation is common for a
+# weekly HRV mean, but it flags so many ordinary weeks that a flag means little.
+_NORMAL_RANGE_SD = 1
+_UNUSUAL_DAY_SD = 2
 
 
 # get_recovery returns one row per day, and Garmin needs a request per 31 nights.
@@ -160,6 +178,48 @@ def _extract(record: dict, fields: dict[str, tuple[tuple[str, ...], int | None]]
         if value is not None:
             out[name] = round(value / divisor, 2) if divisor else value
     return out
+
+
+def against_baseline(values: dict[str, float], recent_from: str) -> dict:
+    """Compare the values since ``recent_from`` with the ones before.
+
+    ``values`` maps ISO dates to measurements and lacks the days without one.
+    The recent days are not part of the baseline, or they would hide their own
+    deviation.
+    """
+    recent = {day: v for day, v in values.items() if day >= recent_from}
+    usual = [v for day, v in values.items() if day < recent_from]
+    result: dict[str, Any] = {
+        "status": "not_enough_data",
+        "recent_values": len(recent),
+        "baseline_values": len(usual),
+    }
+    if recent:
+        latest = max(recent)
+        result["latest"] = {"date": latest, "value": recent[latest]}
+        result["recent_mean"] = round(mean(recent.values()), 2)
+    if len(usual) < _BASELINE_MIN_VALUES:
+        return result
+
+    centre, spread = mean(usual), stdev(usual)
+
+    def position(value: float, width: int) -> str:
+        # Rounded like the output, so that a status never contradicts the numbers.
+        if value < round(centre - width * spread, 2):
+            return "below"
+        return "above" if value > round(centre + width * spread, 2) else "normal"
+
+    result["baseline_mean"] = round(centre, 2)
+    result["normal_low"] = round(centre - _NORMAL_RANGE_SD * spread, 2)
+    result["normal_high"] = round(centre + _NORMAL_RANGE_SD * spread, 2)
+    if len(recent) >= _RECENT_MIN_VALUES:
+        result["status"] = position(result["recent_mean"], _NORMAL_RANGE_SD)
+    result["unusual_days"] = [
+        {"date": day, "value": recent[day], "status": position(recent[day], _UNUSUAL_DAY_SD)}
+        for day in sorted(recent)
+        if position(recent[day], _UNUSUAL_DAY_SD) != "normal"
+    ]
+    return result
 
 
 def with_zero_stress(record: dict) -> dict:
@@ -390,7 +450,8 @@ def get_wellness(
 
     This is the autoregulation input. Check it before prescribing a hard
     session, and compare HRV and resting HR against the athlete's own recent
-    baseline rather than population norms.
+    baseline rather than population norms. compare_to_baseline does that
+    calculation; the means here cover the requested range only.
     """
     if not oldest or not newest:
         default_oldest, default_newest = _default_range(days_back)
@@ -413,6 +474,57 @@ def get_wellness(
             "weight_mean": _mean("weight"),
         },
         "days": records,
+    }
+
+
+@mcp.tool()
+def compare_to_baseline(newest: str | None = None) -> dict:
+    """Compare HRV, resting HR and sleep of the last 7 days with the 60 days before.
+
+    Use this instead of calculating baselines from get_wellness. It answers
+    whether the athlete's recovery is currently unusual for them.
+
+    Args:
+        newest: Last of the 7 days, YYYY-MM-DD. Defaults to today, which
+            includes last night once the watch has synced.
+
+    Per metric (hrv_ms: overnight rMSSD, resting_hr: bpm, sleep_h: hours,
+    sleep_score: 0-100):
+        status: where recent_mean lies relative to normal_low and normal_high:
+            "below", "normal" or "above". "not_enough_data" with fewer than 3
+            recent or 20 baseline values; do not draw a conclusion then.
+        recent_mean, baseline_mean: means of the 7 and of the 60 days.
+        normal_low, normal_high: baseline_mean plus and minus one standard
+            deviation of the daily values.
+        latest: the most recent value with its date. It may be some days old.
+        unusual_days: recent days more than two standard deviations from
+            baseline_mean. About 1 day in 20 does so by chance.
+        recent_values, baseline_values: number of days with a measurement.
+
+    "below" and "above" are directions, not verdicts: low HRV and high resting
+    HR point to strain, illness, alcohol or poor sleep, most of all together
+    and over several days. A single flag is weak evidence. This is neither a
+    readiness score nor a diagnosis; ask the athlete how they feel.
+    """
+    end = parse_date(newest) if newest else date.today()
+    recent_from = end - timedelta(days=_RECENT_DAYS - 1)
+    baseline_from = recent_from - timedelta(days=_BASELINE_DAYS)
+
+    records = client().get_wellness(baseline_from.isoformat(), end.isoformat())
+    days = {r["id"]: _extract(r, _BASELINE_FIELDS) for r in records}
+    return {
+        "recent": {"oldest": recent_from.isoformat(), "newest": end.isoformat()},
+        "baseline": {
+            "oldest": baseline_from.isoformat(),
+            "newest": (recent_from - timedelta(days=1)).isoformat(),
+        },
+        "metrics": {
+            name: against_baseline(
+                {day: values[name] for day, values in days.items() if name in values},
+                recent_from.isoformat(),
+            )
+            for name in _BASELINE_FIELDS
+        },
     }
 
 
