@@ -52,6 +52,7 @@ ACTIVITIES_PAGE_SIZE = 50
 
 TOKEN_RENEWAL_WINDOW_SECONDS = 60 * 60
 MAX_RETRY_AFTER_SECONDS = 30
+KEY_EXPIRY_WARNING_DAYS = 14
 
 
 class GarminError(RuntimeError):
@@ -290,6 +291,32 @@ def parse_date(value: str) -> date:
         return date.fromisoformat(value)
     except ValueError:
         raise GarminError(f"Not a date in the form YYYY-MM-DD: {value!r}") from None
+
+
+def key_expiry(today: date) -> dict[str, Any]:
+    """When the API key expires, from GARMIN_PERSONAL_API_KEY_EXPIRES.
+
+    Garmin's API does not tell, so the user has to write down the date chosen when
+    creating the key. Empty if they did not.
+    """
+    configured = os.environ.get("GARMIN_PERSONAL_API_KEY_EXPIRES", "").strip()
+    if not configured:
+        return {}
+    try:
+        expires = date.fromisoformat(configured)
+    except ValueError:
+        # Not quoted: next to the key's own variable, it may well hold the key.
+        return {"warning": "GARMIN_PERSONAL_API_KEY_EXPIRES is not a date like 2027-01-31."}
+    days_left = (expires - today).days
+    result: dict[str, Any] = {"key_expires": expires.isoformat(), "key_days_left": days_left}
+    if days_left <= KEY_EXPIRY_WARNING_DAYS:
+        state = "expired" if days_left < 0 else "expires"
+        result["warning"] = (
+            f"The Garmin API key {state} on {expires.isoformat()} and cannot be extended. "
+            f"Create a new one at {KEY_PAGE}, then update GARMIN_PERSONAL_API_KEY and "
+            "GARMIN_PERSONAL_API_KEY_EXPIRES."
+        )
+    return result
 
 
 def _jwt_expiry(token: str) -> float:

@@ -20,7 +20,7 @@ import pytest
 from garmin_mcp_bridge import server
 
 SIGNATURES = {
-    "check_connection": "() -> 'dict'",
+    "check_connection": "(days_back: 'int' = 30) -> 'dict'",
     "get_athlete_profile": "() -> 'dict'",
     "list_activities": (
         "(oldest: 'str | None' = None, newest: 'str | None' = None, "

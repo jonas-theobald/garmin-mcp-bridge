@@ -14,6 +14,7 @@ transport later means replacing only the final ``mcp.run()`` call.
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from statistics import mean, stdev
@@ -23,7 +24,13 @@ from mcp.server.fastmcp import FastMCP
 
 from . import analysis, dashboard
 from .client import IntervalsClient, IntervalsError, summarize_stream
-from .garmin_client import GarminAuthError, GarminError, GarminPersonalClient, parse_date
+from .garmin_client import (
+    GarminAuthError,
+    GarminError,
+    GarminPersonalClient,
+    key_expiry,
+    parse_date,
+)
 from .local_files import enclosing_git_repository, write_json
 
 mcp = FastMCP("intervals-icu")
@@ -129,12 +136,14 @@ _RECOVERY_SLEEP_FIELDS = {
 # A week without a single value for a field is worth a warning in get_recovery.
 _SUSPICIOUS_ABSENCE_DAYS = 7
 
-# check_connection looks this far back for activities that did not get synced.
+# check_connection and the archive job compare the two sources this far back.
 _SYNC_CHECK_DAYS = 30
 # A new activity takes a while to reach Intervals.icu. That is not a gap yet.
 _SYNC_GRACE = timedelta(hours=1)
 _SYNC_START_TOLERANCE = timedelta(minutes=5)
 _SYNC_LISTED = 10
+# Rounding explains 1 ms. More than this changes how a night is judged.
+_HRV_TOLERANCE_MS = 5
 
 _SLEEP_STAGE_FIELDS = {
     "deep_min": (("deepSleepSeconds",), 60),
@@ -281,10 +290,12 @@ def missing_in_intervals(garmin: list[dict], intervals: list[dict]) -> list[dict
     ]
 
 
-def activity_sync(intervals: IntervalsClient, garmin: GarminPersonalClient) -> dict:
-    """Compare the last weeks of both sources. Raises if one cannot be read."""
+def activity_sync(
+    intervals: IntervalsClient, garmin: GarminPersonalClient, days: int = _SYNC_CHECK_DAYS
+) -> dict:
+    """Compare the activities of both sources. Raises if one cannot be read."""
     today = date.today()
-    oldest = today - timedelta(days=_SYNC_CHECK_DAYS)
+    oldest = today - timedelta(days=days)
     recorded = garmin.list_activities(oldest.isoformat(), today.isoformat())
     # The two can disagree on the time zone and thus on the date of an activity.
     day = timedelta(days=1)
@@ -293,7 +304,7 @@ def activity_sync(intervals: IntervalsClient, garmin: GarminPersonalClient) -> d
     missing = missing_in_intervals(recorded, synced)
     result: dict[str, Any] = {
         "checked": True,
-        "days": _SYNC_CHECK_DAYS,
+        "days": days,
         "garmin_activities": len(recorded),
         "missing_count": len(missing),
     }
@@ -312,6 +323,40 @@ def activity_sync(intervals: IntervalsClient, garmin: GarminPersonalClient) -> d
             "disconnect the two in Intervals.icu and in Garmin Connect, then connect them "
             "again. It is no fault if the user excluded that activity type from the sync "
             "or deleted the activity in Intervals.icu."
+        )
+    return result
+
+
+def hrv_comparison(
+    intervals: IntervalsClient, garmin: GarminPersonalClient, days: int = _SYNC_CHECK_DAYS
+) -> dict:
+    """Compare the overnight HRV of both sources. Raises if one cannot be read."""
+    oldest, newest = _default_range(days)
+    measured = {
+        r["calendarDate"]: r["lastNightAvg"]
+        for r in garmin.get_hrv_summaries(oldest, newest) if r.get("lastNightAvg") is not None
+    }
+    copied = {
+        r["id"]: r["hrv"]
+        for r in intervals.get_wellness(oldest, newest) if r.get("hrv") is not None
+    }
+    nights = sorted(measured.keys() & copied.keys(), reverse=True)
+    differing = [d for d in nights if abs(measured[d] - copied[d]) > _HRV_TOLERANCE_MS]
+    result: dict[str, Any] = {
+        "checked": True,
+        "days": days,
+        "compared_nights": len(nights),
+        "differing_count": len(differing),
+    }
+    if differing:
+        result["differing"] = [
+            {"date": d, "garmin_ms": measured[d], "intervals_ms": copied[d]}
+            for d in differing[:_SYNC_LISTED]
+        ]
+        result["note"] = (
+            "Use Garmin's value for these nights, which is the original and what "
+            "get_recovery returns. get_wellness and compare_to_baseline use the one of "
+            "Intervals.icu. It can be corrected by hand in the Intervals.icu calendar."
         )
     return result
 
@@ -1028,25 +1073,39 @@ def delete_planned_workout(event_id: int) -> dict:
 
 
 @mcp.tool()
-def check_connection() -> dict:
-    """Verify the API keys, the activity sync and the rate limit headroom.
+def check_connection(days_back: int = 30) -> dict:
+    """Verify the API keys, the sync between both sources and the rate limit headroom.
+
+    Args:
+        days_back: How far back to compare the two sources, 1 to 366 days. Use more
+            than the default if a longer period is judged, such as a training block.
 
     ``garmin_personal_api`` reports on the optional second source separately:
     ``configured`` is false if no Garmin key is set, which is a valid setup
     that only disables the recovery tools. ``ok`` at the top level refers to
-    Intervals.icu alone.
+    Intervals.icu alone. ``key_expires`` and ``key_days_left`` are present if the
+    user configured the date. Pass a ``warning`` on to the user, it appears 14
+    days ahead.
 
     ``activity_sync`` is present only with a working Garmin key. It tells
-    whether the activities of the last 30 days made it from Garmin to
+    whether the activities of the last ``days_back`` days made it from Garmin to
     Intervals.icu. ``missing_count`` above 0 means that totals and CTL/ATL are
     too low: pass ``note`` on to the user before drawing conclusions from them.
     ``missing`` names the latest ones. Activities that ended within the last
     hour are not counted as missing. ``checked`` is false if the comparison
     itself failed, which says nothing about the sync.
+
+    ``hrv_comparison``, under the same condition, names nights for which the two
+    sources differ by more than 5 ms. ``note`` says which value to use.
     """
+    if not 1 <= days_back <= _RECOVERY_MAX_DAYS:
+        raise ValueError(f"days_back has to be between 1 and {_RECOVERY_MAX_DAYS}.")
     athlete = client().get_athlete()
     garmin = _garmin_status()
-    sync = {"activity_sync": _sync_status()} if garmin["ok"] else {}
+    sync = {
+        "activity_sync": _comparison(activity_sync, "activities", days_back),
+        "hrv_comparison": _comparison(hrv_comparison, "HRV", days_back),
+    } if garmin["ok"] else {}
     limit = client().rate_limit
     return {
         "ok": True,
@@ -1063,26 +1122,27 @@ def _garmin_status() -> dict:
     """Never raises: a Garmin problem must not hide the Intervals.icu result."""
     if not os.environ.get("GARMIN_PERSONAL_API_KEY", "").strip():
         return {"configured": False, "ok": False}
-    today = date.today().isoformat()
+    today = date.today()
+    expiry = key_expiry(today)
     try:
-        garmin_client().get_daily_summaries(today, today)
+        garmin_client().get_daily_summaries(today.isoformat(), today.isoformat())
     except GarminError as exc:
-        return {"configured": True, "ok": False, "error": str(exc)}
+        return {"configured": True, "ok": False, "error": str(exc), **expiry}
     except Exception as exc:
         # Only the class name: an unforeseen message could quote the key.
         error = f"Unexpected {type(exc).__name__} while calling Garmin."
-        return {"configured": True, "ok": False, "error": error}
-    return {"configured": True, "ok": True}
+        return {"configured": True, "ok": False, "error": error, **expiry}
+    return {"configured": True, "ok": True, **expiry}
 
 
-def _sync_status() -> dict:
+def _comparison(compare: Callable[..., dict], what: str, days: int) -> dict:
     """Never raises, for the same reason as _garmin_status."""
     try:
-        return activity_sync(client(), garmin_client())
+        return compare(client(), garmin_client(), days)
     except (IntervalsError, GarminError) as exc:
         return {"checked": False, "error": str(exc)}
     except Exception as exc:
-        error = f"Unexpected {type(exc).__name__} while comparing activities."
+        error = f"Unexpected {type(exc).__name__} while comparing {what}."
         return {"checked": False, "error": error}
 
 

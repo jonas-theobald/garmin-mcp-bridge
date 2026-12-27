@@ -365,7 +365,7 @@ def test_night_without_score_or_timing_omits_them(install_garmin_client):
 
 
 def _athlete(request: httpx.Request) -> httpx.Response:
-    is_list = request.url.path.endswith("/activities")
+    is_list = request.url.path.endswith(("/activities", "/wellness"))
     return httpx.Response(
         200,
         json=[] if is_list else {"id": "i1", "name": "Test"},
@@ -396,6 +396,9 @@ def test_connection_with_working_garmin_key(install_server_client, install_garmi
         "garmin_personal_api": {"configured": True, "ok": True},
         "activity_sync": {
             "checked": True, "days": 30, "garmin_activities": 0, "missing_count": 0,
+        },
+        "hrv_comparison": {
+            "checked": True, "days": 30, "compared_nights": 0, "differing_count": 0,
         },
     }
 
@@ -525,6 +528,114 @@ def test_intervals_is_asked_for_a_day_more_on_both_sides(sync_of):
     assert garmin["endDate"] == today.isoformat()
     assert intervals["oldest"] == (today - timedelta(days=31)).isoformat()
     assert intervals["newest"] == (today + timedelta(days=1)).isoformat()
+
+
+def test_the_period_can_be_extended(install_server_client, install_garmin_client):
+    asked = []
+
+    def intervals(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.params.get("oldest"))
+        return _athlete(request)
+
+    install_server_client(intervals)
+    fake = FakeGarmin(garmin_data())
+    install_garmin_client(fake)
+    result = server.check_connection(days_back=90)
+    assert result["activity_sync"]["days"] == result["hrv_comparison"]["days"] == 90
+    start = date.today() - timedelta(days=90)
+    assert {start.isoformat(), (start - timedelta(days=1)).isoformat()} <= set(asked)
+    assert next(r.url.params["startDate"] for r in fake.requests
+                if r.url.path.endswith(ACTIVITIES)) == start.isoformat()
+
+
+@pytest.mark.parametrize("days", [0, -1, 367])
+def test_an_impossible_period_is_refused(install_server_client, days):
+    install_server_client(_athlete)
+    with pytest.raises(ValueError, match="between 1 and 366"):
+        server.check_connection(days_back=days)
+
+
+def _hrv_of(garmin: dict[str, object], intervals: dict[str, object], install) -> dict:
+    install_server_client, install_garmin_client = install
+
+    def intervals_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/wellness"):
+            return httpx.Response(200, json=[{"id": d, "hrv": v} for d, v in intervals.items()])
+        return _athlete(request)
+
+    install_server_client(intervals_handler)
+    rows = [{"calendarDate": d, "lastNightAvg": v} for d, v in garmin.items()]
+    install_garmin_client(FakeGarmin(garmin_data(hrv=httpx.Response(
+        200, json={"hrvSummaries": rows}
+    ))))
+    return server.check_connection()["hrv_comparison"]
+
+
+def test_differing_hrv_is_named(install_server_client, install_garmin_client):
+    result = _hrv_of(
+        {"2026-01-01": 60, "2026-01-02": 60, "2026-01-03": 60, "2026-01-04": 60, "2026-01-05": 60},
+        # Exactly 5 ms is tolerated, a night only one source has is no difference.
+        {"2026-01-01": 65, "2026-01-02": 66, "2026-01-03": 40, "2026-01-04": None},
+        (install_server_client, install_garmin_client),
+    )
+    assert "Garmin's value" in result.pop("note")
+    assert result == {
+        "checked": True, "days": 30, "compared_nights": 3, "differing_count": 2,
+        "differing": [
+            {"date": "2026-01-03", "garmin_ms": 60, "intervals_ms": 40},
+            {"date": "2026-01-02", "garmin_ms": 60, "intervals_ms": 66},
+        ],
+    }
+
+
+def test_a_failed_hrv_comparison_leaves_the_rest_alone(
+    install_server_client, install_garmin_client
+):
+    install_server_client(_athlete)
+    install_garmin_client(FakeGarmin(garmin_data(hrv=httpx.Response(500))))
+    result = server.check_connection()
+    assert result["hrv_comparison"]["checked"] is False
+    assert "Garmin returned 500" in result["hrv_comparison"]["error"]
+    assert result["activity_sync"]["checked"] is True
+
+
+@pytest.mark.parametrize(
+    ("days_left", "warning"),
+    [(200, None), (15, None), (14, "expires on"), (0, "expires on"), (-1, "expired on")],
+)
+def test_key_expiry(install_server_client, install_garmin_client, monkeypatch, days_left, warning):
+    expires = (date.today() + timedelta(days=days_left)).isoformat()
+    monkeypatch.setenv("GARMIN_PERSONAL_API_KEY_EXPIRES", expires)
+    install_server_client(_athlete)
+    install_garmin_client(FakeGarmin(garmin_data()))
+    status = server.check_connection()["garmin_personal_api"]
+    if warning:
+        assert f"{warning} {expires}" in status.pop("warning")
+    assert status == {
+        "configured": True, "ok": True, "key_expires": expires, "key_days_left": days_left,
+    }
+
+
+def test_a_rejected_key_still_shows_its_expiry(
+    install_server_client, install_garmin_client, monkeypatch
+):
+    monkeypatch.setenv("GARMIN_PERSONAL_API_KEY_EXPIRES", "2026-01-01")
+    install_server_client(_athlete)
+    install_garmin_client(lambda request: httpx.Response(401))
+    status = server.check_connection()["garmin_personal_api"]
+    assert status["ok"] is False and "rejected the API key" in status["error"]
+    assert "expired on 2026-01-01" in status["warning"]
+
+
+def test_a_key_in_the_wrong_variable_is_not_repeated(
+    install_server_client, install_garmin_client, monkeypatch
+):
+    monkeypatch.setenv("GARMIN_PERSONAL_API_KEY_EXPIRES", FAKE_GARMIN_KEY)
+    install_server_client(_athlete)
+    install_garmin_client(FakeGarmin(garmin_data()))
+    result = server.check_connection()
+    assert "not a date" in result["garmin_personal_api"]["warning"]
+    assert FAKE_GARMIN_KEY not in str(result)
 
 
 @pytest.mark.parametrize(

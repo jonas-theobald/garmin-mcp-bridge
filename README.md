@@ -24,7 +24,7 @@ Fourteen tools your MCP client can call. Eleven use Intervals.icu:
 
 | Tool | What it does |
 |---|---|
-| `check_connection` | Verify the API keys, report rate limit headroom. With a Garmin key, also name activities that did not reach Intervals.icu |
+| `check_connection` | Verify the API keys, report rate limit headroom. With a Garmin key, also name activities that did not reach Intervals.icu and nights whose HRV differs, and warn before the key expires |
 | `get_athlete_profile` | Thresholds, HR/pace/power zones, FTP, weight |
 | `list_activities` | Activities in a date range, with totals for time, distance, elevation and load |
 | `get_activity` | One session in detail, including detected intervals |
@@ -96,6 +96,12 @@ Skip this if you do not need stress, Body Battery or sleep stages. Everything el
 3. Copy the key right away. Garmin shows it only once.
 
 **The key expires**, after one year at the latest, and cannot be extended. Garmin sends an email about a week before. Create a new key then and run the installer again, or replace `GARMIN_PERSONAL_API_KEY` in your client config. Until you do, only the recovery tools fail.
+
+The API does not tell when a key expires. Write the date down next to the key, and `check_connection` and the [weekly archive job](#keeping-your-own-copy) warn you 14 days ahead:
+
+```
+GARMIN_PERSONAL_API_KEY_EXPIRES=2027-01-31
+```
 
 The key gives read access to your health data, so treat it like a password too. Garmin's terms limit the API to personal, non-commercial use.
 
@@ -284,7 +290,9 @@ If you get `false`, open the workout in the Intervals.icu web app and save it â€
 
 **Zero activities.** The backfill has not run â€” see step 3. Wellness and activities backfill separately.
 
-**Recent activities are missing.** The activity sync can stop while wellness data keeps arriving. Nothing fails then, but totals and CTL/ATL are too low. With a Garmin key, `check_connection` compares the last 30 days of both sources and names what is missing under `activity_sync`, so ask for it at the start of a coaching session. The [weekly archive job](#keeping-your-own-copy) checks the same on its own. To fill the gap, use **Download old data**. If new activities do not arrive either, disconnect on both sides and reconnect. [Step 3](#3-run-the-backfill) describes both.
+**Recent activities are missing.** The activity sync can stop while wellness data keeps arriving. Nothing fails then, but totals and CTL/ATL are too low. With a Garmin key, `check_connection` compares the last 30 days of both sources and names what is missing under `activity_sync`, so ask for it at the start of a coaching session. For a longer period ask for more days, for example 90. The [weekly archive job](#keeping-your-own-copy) checks the same on its own. To fill the gap, use **Download old data**. If new activities do not arrive either, disconnect on both sides and reconnect. [Step 3](#3-run-the-backfill) describes both.
+
+**HRV differs between two tools.** `get_recovery` returns Garmin's value, `get_wellness` the copy in Intervals.icu, which can be wrong for single nights. `check_connection` lists nights that differ by more than 5 ms under `hrv_comparison`. Garmin's value is the original; you can correct the copy in the Intervals.icu calendar.
 
 **Sporadic 403s.** Intervals.icu sits behind Cloudflare, which challenges default library user agents. The client sends a browser-like `User-Agent` for this reason; do not remove it.
 
@@ -374,7 +382,7 @@ launchctl kickstart gui/$(id -u)/garmin-mcp-bridge.archive   # first run now
 cat ~/GarminArchive/archive.log
 ```
 
-It runs on Mondays at 9 and shows a notification if something fails, for example an expired key. If `.env` also contains `INTERVALS_API_KEY`, the job checks the activity sync as well and notifies you about activities of the last 30 days that did not reach Intervals.icu. To remove the job: `launchctl bootout gui/$(id -u)/garmin-mcp-bridge.archive` and delete the file.
+It runs on Mondays at 9 and shows a notification if something fails, or if the key expires within 14 days and `.env` contains the date. If `.env` also contains `INTERVALS_API_KEY`, the job checks the activity sync as well and notifies you about activities of the last 30 days that did not reach Intervals.icu. To remove the job: `launchctl bootout gui/$(id -u)/garmin-mcp-bridge.archive` and delete the file.
 
 For your complete history including activity files, request an export from [Garmin's data management page](https://www.garmin.com/account/datamanagement/).
 

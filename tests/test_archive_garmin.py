@@ -239,6 +239,20 @@ def test_single_failing_source_fails_the_run(command, garmin):
     assert code == 1 and "sleep" in notified[0]
 
 
+@pytest.mark.parametrize(("days_left", "status", "alerts"), [(15, "ok", 0), (14, "WARN", 1)])
+def test_key_about_to_expire_is_notified(
+    command, monkeypatch, capsys, days_left, status, alerts
+):
+    expires = date.today() + timedelta(days=days_left)
+    monkeypatch.setenv("GARMIN_PERSONAL_API_KEY_EXPIRES", expires.isoformat())
+    code, notified = command("--notify", "--since", "2026-06-01")
+    # The archive itself worked, so the run did not fail.
+    assert (code, len(notified)) == (0, alerts)
+    assert all(f"expires on {expires}" in message for message in notified)
+    line = capsys.readouterr().out.splitlines()[1]
+    assert line.split()[0] == status
+
+
 # --------------------------------------------------------------- activity sync
 
 
