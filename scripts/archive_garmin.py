@@ -15,7 +15,8 @@ never changed, so a problem on Garmin's side cannot damage the archive.
 
 If INTERVALS_API_KEY is set, the run also checks whether the activities of the
 last 30 days reached Intervals.icu. That sync can stop without any error, and
-check_connection only tells those who ask.
+check_connection only tells those who ask. With GARMIN_PERSONAL_API_KEY_EXPIRES
+it warns two weeks before the key expires.
 
 The key comes from GARMIN_PERSONAL_API_KEY or, on macOS, from the Keychain item
 "garmin-personal-api". The scheduled job loads the repository's .env if there is
@@ -23,9 +24,9 @@ one.
 
     --dir PATH         Target folder. Defaults to ~/GarminArchive.
     --since DATE       Go back to this day (YYYY-MM-DD) and fill gaps.
-    --notify           Show a macOS notification if the run fails or activities
-                       are missing. A backup that stops unnoticed is worse than
-                       none.
+    --notify           Show a macOS notification if the run fails, activities are
+                       missing or the key is about to expire. A backup that stops
+                       unnoticed is worse than none.
     --print-schedule   Print a launchd job for a weekly run. See the README.
 """
 
@@ -46,7 +47,12 @@ from pathlib import Path
 from typing import Any
 
 from garmin_mcp_bridge.client import IntervalsClient, IntervalsError
-from garmin_mcp_bridge.garmin_client import GarminAuthError, GarminError, GarminPersonalClient
+from garmin_mcp_bridge.garmin_client import (
+    GarminAuthError,
+    GarminError,
+    GarminPersonalClient,
+    key_expiry,
+)
 from garmin_mcp_bridge.local_files import enclosing_git_repository, write_json
 from garmin_mcp_bridge.server import activity_sync
 
@@ -183,6 +189,16 @@ def check_sync(garmin: GarminPersonalClient) -> tuple[str, str]:
     )
 
 
+def check_expiry(today: date) -> tuple[str, str]:
+    """Does the Garmin key expire soon? Returns (status, message)."""
+    expiry = key_expiry(today)
+    if "warning" in expiry:
+        return "WARN", expiry["warning"]
+    if not expiry:
+        return "skip", "key expiry: GARMIN_PERSONAL_API_KEY_EXPIRES is not set"
+    return "ok", f"key expiry: {expiry['key_days_left']} days left"
+
+
 def find_key() -> str | None:
     key = os.environ.get("GARMIN_PERSONAL_API_KEY", "").strip()
     if key or sys.platform != "darwin":
@@ -253,8 +269,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.print_schedule:
             print(schedule(root))
             return 0
-        api = GarminPersonalClient(api_key=find_key())
         print(f"{date.today()}  {root}")
+        # First, because an expired key ends the run and this explains why.
+        status, message = check_expiry(date.today())
+        print(f"  {status:5} {message}")
+        if status == "WARN":
+            alerts.append(message)
+        api = GarminPersonalClient(api_key=find_key())
         for succeeded, message in archive(api, root, date.today(), args.since):
             print(f"  {'ok   ' if succeeded else 'FAIL '} {message}")
             if not succeeded:

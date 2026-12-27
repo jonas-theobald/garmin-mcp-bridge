@@ -15,8 +15,9 @@ that a row names, run that check. If you find a new way to break things, add a r
 | `compare_to_baseline` calls a normal week unusual, or judges by too few values | `test_baseline.py` | every PR |
 | Garmin renames a field, which then silently disappears | `get_recovery` adds a warning after a week without a value; `selftest.py` reports `WARN garmin field names` | every call; before a release |
 | Garmin changes a limit, the token format or an endpoint | `selftest.py`, then `scripts/probe_garmin.py` for details | before a release, or when a tool reports errors |
-| Activities stop reaching Intervals.icu, so CTL/ATL are too low without any error | `check_connection` compares the last 30 days with Garmin's list; the weekly archive job does so too and shows a notification; `selftest.py` reports `WARN activity sync`; `test_garmin_tools.py` and `test_archive_garmin.py` test both | every call; weekly; before a release; every PR |
-| The Garmin key expires | Garmin's email a week before; `check_connection` | when it happens |
+| Activities stop reaching Intervals.icu, so CTL/ATL are too low without any error | `check_connection` compares the last 30 days, or more on request, with Garmin's list; the weekly archive job does so too and shows a notification; `selftest.py` reports `WARN activity sync`; `test_garmin_tools.py` and `test_archive_garmin.py` test both | every call; weekly; before a release; every PR |
+| The Garmin key expires | with `GARMIN_PERSONAL_API_KEY_EXPIRES` set, `check_connection` and a notification of the weekly archive job warn 14 days ahead; Garmin's email a week before | every call; weekly |
+| HRV in Intervals.icu differs from Garmin's | `check_connection` names the nights; `selftest.py` reports `WARN hrv comparison`; `test_garmin_tools.py` | every call; before a release; every PR |
 | Garmin is down or the key is missing | `test_garmin_tools.py`: Intervals.icu tools and the other sources keep working | every PR |
 | The local archive loses or overwrites good data | `test_archive_garmin.py`: old days are frozen, a record is never replaced by an emptier one, writes are atomic | every PR |
 | The local archive stops without anyone noticing | a failed scheduled run shows a notification; `test_archive_garmin.py` | every run |

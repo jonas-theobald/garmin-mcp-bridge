@@ -52,6 +52,7 @@ def clean_environment(monkeypatch):
     """Keep settings exported in the developer's shell out of the tests."""
     monkeypatch.delenv("INTERVALS_API_KEY", raising=False)
     monkeypatch.delenv("GARMIN_PERSONAL_API_KEY", raising=False)
+    monkeypatch.delenv("GARMIN_PERSONAL_API_KEY_EXPIRES", raising=False)
     monkeypatch.delenv("INTERVALS_ATHLETE_ID", raising=False)
     monkeypatch.delenv("DASHBOARD_EXPORT_DIR", raising=False)
     monkeypatch.setattr(server, "_garmin_client", None)

@@ -136,7 +136,10 @@ without values.
 
 - Auth: the key is exchanged for a 24 h access token. That response is the bare JWT
   as plain text, not JSON. There is no refresh token; exchange the key again.
-- Keys last one year at most. Users have to create a new one by hand.
+- Keys last one year at most. Users have to create a new one by hand. Neither the API
+  nor the token tells the date, so it comes from `GARMIN_PERSONAL_API_KEY_EXPIRES`.
+- HRV in Intervals.icu can differ from Garmin's own value for single nights. In the one
+  case examined, Garmin's nightly mean matched its single readings and the copy did not.
 - Too long a range returns HTTP 400 without a reason. The limits are constants in
   `garmin_client.py`.
 - Sleep summaries contain a row with `calendarDate: null` for a night without sleep.

@@ -27,6 +27,7 @@ from garmin_mcp_bridge.server import (
     activity_sync,
     analyze_activity,
     compare_to_baseline,
+    hrv_comparison,
     never_reported,
     with_zero_stress,
 )
@@ -82,9 +83,17 @@ def check_garmin(intervals: IntervalsClient, oldest: str, newest: str) -> None:
             f"{sync['missing_count']} missing in Intervals.icu"
         )
 
+    def _hrv_comparison():
+        garmin["compared"] = compared = hrv_comparison(intervals, garmin["api"])
+        return (
+            f"{compared['compared_nights']} nights in {compared['days']}d, "
+            f"{compared['differing_count']} differ from Intervals.icu"
+        )
+
     check("garmin key + daily summaries", _summaries)
     if results[-1][0] == FAIL:
-        for name in ("garmin hrv", "garmin sleep", "garmin sleep detail", "activity sync"):
+        for name in ("garmin hrv", "garmin sleep", "garmin sleep detail", "activity sync",
+                     "hrv comparison"):
             results.append((SKIP, name, "daily summaries failed"))
         return
     check("garmin hrv", _hrv)
@@ -94,6 +103,9 @@ def check_garmin(intervals: IntervalsClient, oldest: str, newest: str) -> None:
     check("activity sync", _sync)
     if garmin.get("sync", {}).get("missing_count"):
         # The code works; the account's connection needs attention.
+        results[-1] = (WARN, *results[-1][1:])
+    check("hrv comparison", _hrv_comparison)
+    if garmin.get("compared", {}).get("differing_count"):
         results[-1] = (WARN, *results[-1][1:])
 
     # Dropped silently at runtime, so this is where a renamed field shows up.
