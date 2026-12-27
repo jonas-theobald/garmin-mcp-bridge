@@ -25,6 +25,7 @@ from garmin_mcp_bridge.server import (
     _RECOVERY_HRV_FIELDS,
     _RECOVERY_SLEEP_FIELDS,
     activity_sync,
+    analyze_activity,
     compare_to_baseline,
     never_reported,
     with_zero_stress,
@@ -169,6 +170,15 @@ def main() -> int:
         streams = api.get_streams(acts[0]["id"], ["heartrate", "altitude"])
         return f"streams: {({s.get('type'): len(s.get('data') or []) for s in streams})}"
 
+    def _analysis():
+        acts = state.get("activities") or []
+        if not acts:
+            raise RuntimeError("no activity available to inspect")
+        result = analyze_activity(acts[0]["id"])
+        if "parts" not in result:
+            return result["note"]
+        return f"{result['samples']} samples, {len(result.get('km_splits', []))} kilometre splits"
+
     def _wellness():
         records = api.get_wellness(month_ago, today_str)
         with_hrv = sum(1 for r in records if r.get("hrv") is not None)
@@ -188,6 +198,7 @@ def main() -> int:
     check("list activities (30d)", _activities)
     check("activity detail + intervals", _detail)
     check("activity streams", _streams)
+    check("activity analysis", _analysis)
     check("wellness (HRV/sleep/RHR)", _wellness)
     check("comparison with baseline", _baseline)
     check("calendar events", _events)

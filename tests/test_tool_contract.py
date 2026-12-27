@@ -28,6 +28,10 @@ SIGNATURES = {
     ),
     "get_activity": "(activity_id: 'str', include_intervals: 'bool' = True) -> 'dict'",
     "get_activity_streams": "(activity_id: 'str', types: 'list[str] | None' = None) -> 'dict'",
+    "analyze_activity": "(activity_id: 'str', split_km: 'float | None' = None) -> 'dict'",
+    "export_dashboard_data": (
+        "(activities_since: 'str', session_ids: 'list[str] | None' = None) -> 'dict'"
+    ),
     "get_wellness": (
         "(oldest: 'str | None' = None, newest: 'str | None' = None, "
         "days_back: 'int' = 14) -> 'dict'"
