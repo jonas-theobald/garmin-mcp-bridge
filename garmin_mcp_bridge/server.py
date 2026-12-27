@@ -15,13 +15,16 @@ from __future__ import annotations
 
 import os
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from statistics import mean, stdev
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 
+from . import analysis, dashboard
 from .client import IntervalsClient, IntervalsError, summarize_stream
 from .garmin_client import GarminAuthError, GarminError, GarminPersonalClient, parse_date
+from .local_files import enclosing_git_repository, write_json
 
 mcp = FastMCP("intervals-icu")
 
@@ -440,6 +443,51 @@ def get_activity_streams(
     }
 
 
+def _full_streams(activity_id: str) -> dict[str, list]:
+    streams = client().get_streams(activity_id, list(analysis.STREAMS))
+    return {s["type"]: s.get("data") or [] for s in streams if s.get("type")}
+
+
+@mcp.tool()
+def analyze_activity(activity_id: str, split_km: float | None = None) -> dict:
+    """Evaluate one activity on its complete per-second data.
+
+    Use this for section means, kilometre splits, uphill against downhill, heart
+    rate drift and pauses. Do not work these out from get_activity_streams, whose
+    ~200 points are too coarse.
+
+    Args:
+        activity_id: e.g. "i55751783".
+        split_km: Where to divide the activity into two parts. By default that is
+            the highest point if there is a climb of 200 m or more with enough
+            distance on both sides, otherwise half the distance.
+
+    Returns (km, minutes, km/h, bpm, metres; what was not measured is absent):
+        split: where the two parts meet and why there: highest_point,
+            half_distance, half_time (no distance recorded) or given_km.
+        parts: the first and the second part. ``minutes`` is recorded time,
+            ``moving_min`` excludes standing. Speed refers to moving time, heart
+            rate to all recorded time.
+        terrain: the same for all uphill, flat and downhill sections together;
+            uphill and downhill mean a grade of more than 3 %.
+        hr_drift: heart rate of the first and second half of the moving time.
+            Only says something about endurance if effort and terrain were steady.
+        pauses: interruptions of a minute or more, with position and minutes after
+            the start. ``recording_paused``: the watch was stopped. ``standing``:
+            it kept recording. paused_min and standing_min are the totals and
+            include shorter ones.
+        km_splits: one row per kilometre.
+        climb_m, descent_m: from altitude changes of 2 m and more, so they can
+            differ by some percent from Garmin's total.
+    """
+    activity = client().get_activity(activity_id)
+    result = analysis.analyze(_full_streams(activity_id), split_km)
+    head = _pick(activity, ["id", "name", "type", "start_date_local"])
+    if result is None:
+        return {**head, "note": "This activity has no recorded time series."}
+    return head | result
+
+
 @mcp.tool()
 def get_wellness(
     oldest: str | None = None,
@@ -712,6 +760,168 @@ def get_sleep_detail(date: str) -> dict:
         "score": _extract(record.get("sleepScores") or {}, _SLEEP_SCORE_FIELDS),
     }
     return {k: v for k, v in result.items() if v is not None and v != {}}
+
+
+# -------------------------------------------------------------- dashboard export
+
+
+def _export_folder() -> Path:
+    configured = os.environ.get("DASHBOARD_EXPORT_DIR", "").strip()
+    if not configured:
+        raise ValueError(
+            "DASHBOARD_EXPORT_DIR is not set. Add the target folder to the env block of "
+            "the server entry and restart the client."
+        )
+    folder = Path(configured).expanduser()
+    if not folder.is_absolute():
+        raise ValueError(f"DASHBOARD_EXPORT_DIR has to be an absolute path, not {configured!r}.")
+    repository = enclosing_git_repository(folder.resolve())
+    if repository:
+        raise ValueError(
+            f"{folder} is inside the Git repository {repository}. Health data must not end "
+            "up in a commit; choose another folder."
+        )
+    # A typo would otherwise create a folder nobody looks into.
+    if not folder.parent.is_dir():
+        raise ValueError(f"{folder.parent} does not exist, so the export has no place to go.")
+    return folder
+
+
+def _recovery_and_months(today: date) -> dict[str, list[dict]]:
+    start = dashboard.month_start(today).isoformat()
+    recent = (today - timedelta(days=dashboard.RECOVERY_DAYS - 1)).isoformat()
+    end = today.isoformat()
+    wellness = {r["id"]: r for r in client().get_wellness(start, end)}
+
+    # Unlike get_recovery, an endpoint that fails stops the export of these files:
+    # in a file nobody could tell the outage from a night without a measurement.
+    api = garmin_client()
+    days: dict[str, dict] = {}
+    hrv = {}
+    for record in api.get_hrv_summaries(start, end):
+        values = _extract(record, _RECOVERY_HRV_FIELDS)
+        days.setdefault(record["calendarDate"], {}).update(values)
+        if "hrv_last_night_ms" in values:
+            hrv[record["calendarDate"]] = values["hrv_last_night_ms"]
+    for records, fields in (
+        (api.get_daily_summaries(recent, end), _RECOVERY_DAILY_FIELDS),
+        (api.get_sleep_summaries(recent, end), _RECOVERY_SLEEP_FIELDS),
+    ):
+        for record in records:
+            days.setdefault(record["calendarDate"], {}).update(_extract(record, fields))
+    return {
+        "erholung.json": dashboard.recovery_rows(today, days, wellness),
+        "monate.json": dashboard.month_rows(hrv, wellness),
+    }
+
+
+def _describe(rows: list[dict]) -> dict:
+    """Enough to check a file without reading it: size, period and gaps."""
+    result: dict[str, Any] = {"rows": len(rows)}
+    if rows and "datum" in rows[0]:
+        result |= {"from": rows[0]["datum"], "to": rows[-1]["datum"]}
+    missing = {k: sum(r[k] is None for r in rows) for k in (rows[0] if rows else {})}
+    if any(missing.values()):
+        result["missing_values"] = {k: n for k, n in missing.items() if n}
+    return result
+
+
+@mcp.tool()
+def export_dashboard_data(
+    activities_since: str, session_ids: list[str] | None = None
+) -> dict:
+    """Write the data files of the training dashboard to the local disk.
+
+    Use this instead of copying values from other tools by hand. The files go to
+    the folder in DASHBOARD_EXPORT_DIR, replacing those of the last export; no
+    other file is touched and nothing is sent anywhere. Each is
+    ``{"rows": [...]}`` in ascending order, with null for what was not measured.
+
+    Args:
+        activities_since: First day of einheiten.json, YYYY-MM-DD.
+        session_ids: Activities to take apart, e.g. ["i55751783"]. Without them
+            analyse.json and verlauf.json stay as they are.
+
+    Files:
+        erholung.json: the last 28 days including today. HRV, resting HR, sleep,
+            Body Battery and stress from Garmin, CTL and ATL from Intervals.icu.
+        monate.json: means per month, at most 12. HRV from Garmin. Resting HR only of
+            days with a measured night.
+        einheiten.json: activities from Intervals.icu. Types without a category
+            of their own, such as breathing exercises, are counted in left_out.
+        plan.json: planned sessions and races of the 7 days after today.
+        analyse.json, verlauf.json: key figures and ~200 points per session, worked
+            out on per-second data. Never contains GPS positions.
+
+    Returns no measurements, only what is needed to check the export: rows,
+    period, totals and missing values per file. A file listed in ``failed`` was not
+    written and still holds the data of an earlier export; tell the user.
+    ``devices`` names what recorded the activities, for the source line that
+    Garmin's brand guidelines ask for.
+    """
+    folder = _export_folder()
+    today = date.today()
+    since = parse_date(activities_since)
+    files: dict[str, list[dict]] = {}
+    details: dict[str, dict] = {}
+    failed: dict[str, str] = {}
+    devices: set[str] = set()
+
+    def activities() -> dict[str, list[dict]]:
+        found = client().list_activities(since.isoformat(), today.isoformat())
+        rows, left_out = dashboard.activity_rows(found)
+        devices.update(a["device_name"] for a in found if a.get("device_name"))
+        details["einheiten.json"] = {
+            "totals": {
+                name: round(sum(r[name] or 0 for r in rows), 1)
+                for name in ("minuten", "km", "hm", "load")
+            },
+            **({"left_out": left_out} if left_out else {}),
+        }
+        return {"einheiten.json": rows}
+
+    def plan() -> dict[str, list[dict]]:
+        first, last = today + timedelta(days=1), today + timedelta(days=dashboard.PLAN_DAYS)
+        events = client().list_events(first.isoformat(), last.isoformat())
+        return {"plan.json": dashboard.plan_rows(events)}
+
+    def sessions() -> dict[str, list[dict]]:
+        figures, points = [], []
+        for activity_id in session_ids or []:
+            rows = dashboard.session_rows(
+                client().get_activity(activity_id), _full_streams(activity_id)
+            )
+            if rows is None:
+                raise IntervalsError(f"{activity_id} has no recorded time series.")
+            figures.append(rows[0])
+            points.extend(rows[1])
+        return {"analyse.json": figures, "verlauf.json": points}
+
+    steps = [
+        (("erholung.json", "monate.json"), lambda: _recovery_and_months(today)),
+        (("einheiten.json",), activities),
+        (("plan.json",), plan),
+    ]
+    if session_ids:
+        steps.append((("analyse.json", "verlauf.json"), sessions))
+    for names, build in steps:
+        try:
+            files |= build()
+        except (IntervalsError, GarminError) as exc:
+            failed |= dict.fromkeys(names, str(exc))
+    if not files:
+        raise IntervalsError("Nothing was exported. " + " ".join(dict.fromkeys(failed.values())))
+
+    for name, rows in files.items():
+        write_json(folder / name, {"rows": rows})
+    result: dict[str, Any] = {
+        "folder": str(folder),
+        "written": {name: _describe(rows) | details.get(name, {}) for name, rows in files.items()},
+        "devices": sorted(devices),
+    }
+    if failed:
+        result["failed"] = failed
+    return result
 
 
 # ----------------------------------------------------------------- write tools

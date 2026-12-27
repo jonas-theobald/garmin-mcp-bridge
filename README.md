@@ -16,11 +16,11 @@ watch ──► Connect ───┤                            │             
              └─── Intervals.icu ◄─────────── planned workouts ◄──────────────┘
 ```
 
-The server is free, runs locally and stores nothing. Your data stays with Garmin and Intervals.icu, which keeps its own copy of what you sync, and whatever a tool returns goes to your MCP client. Intervals.icu is free to use (donation-supported).
+The server is free, runs locally and stores nothing, unless you ask it to [export files for a dashboard](#exporting-data-for-a-dashboard). Your data stays with Garmin and Intervals.icu, which keeps its own copy of what you sync, and whatever a tool returns goes to your MCP client. Intervals.icu is free to use (donation-supported).
 
 ## What you get
 
-Twelve tools your MCP client can call. Ten use Intervals.icu:
+Fourteen tools your MCP client can call. Eleven use Intervals.icu:
 
 | Tool | What it does |
 |---|---|
@@ -29,6 +29,7 @@ Twelve tools your MCP client can call. Ten use Intervals.icu:
 | `list_activities` | Activities in a date range, with totals for time, distance, elevation and load |
 | `get_activity` | One session in detail, including detected intervals |
 | `get_activity_streams` | Time series (HR, altitude, pace, gradient, cadence), downsampled |
+| `analyze_activity` | Evaluation of one session on every recorded sample: ascent and descent or two halves, uphill against downhill, HR drift, pauses, kilometre splits |
 | `get_wellness` | HRV, resting HR, sleep, weight, CTL/ATL, plus computed baselines |
 | `compare_to_baseline` | HRV, resting HR and sleep of the last 7 days against your own normal range from the 60 days before |
 | `list_planned_workouts` | Calendar: planned sessions, notes, races |
@@ -41,6 +42,12 @@ Two more use Garmin's Personal API and need the optional Garmin key:
 |---|---|
 | `get_recovery` | Per day: stress, Body Battery, HRV, resting HR, sleep duration and score, plus means |
 | `get_sleep_detail` | One night: sleep stages, score and timing |
+
+One writes files and uses both sources:
+
+| Tool | What it does |
+|---|---|
+| `export_dashboard_data` | Write recovery, activities, monthly means and the week's plan as JSON files [for a dashboard](#exporting-data-for-a-dashboard) |
 
 Then ask things like *"compare my last four weeks of load to the block before"*, *"was my easy pace drifting?"*, or *"build tomorrow's threshold session and put it on my watch"*.
 
@@ -183,6 +190,7 @@ PASS  sport settings / zones              LTHR=165 maxHR=185 zones=7
 PASS  list activities (30d)               12 activities, newest: Run 2026-01-15T07:30:00
 PASS  activity detail + intervals         Easy run — 5 intervals
 PASS  activity streams                    streams: {'heartrate': 3600, 'altitude': 3600}
+PASS  activity analysis                   3600 samples, 10 kilometre splits
 PASS  wellness (HRV/sleep/RHR)            31 days, 30 with HRV
 PASS  comparison with baseline            4 of 4 metrics have enough data
 PASS  calendar events                     0 planned events in next 30d
@@ -324,9 +332,31 @@ exec /absolute/path/to/.venv/bin/python -m garmin_mcp_bridge.server
 
 **Windows** — the same pattern works with a `.cmd` wrapper reading from Credential Manager via `cmdkey`.
 
+## Exporting data for a dashboard
+
+A dashboard needs more numbers than a language model should copy by hand: it takes long and typing errors go unnoticed. `export_dashboard_data` writes them to disk instead and returns only what is needed to check them: rows, period, totals and gaps per file.
+
+Tell the server where to write, in the `env` block of the client config or in `.env`, and restart the client:
+
+```
+DASHBOARD_EXPORT_DIR=/absolute/path/to/dashboard-data
+```
+
+| File | Content |
+|---|---|
+| `erholung.json` | Last 28 days: HRV, resting HR, sleep, Body Battery, stress, CTL and ATL |
+| `monate.json` | Means per month, at most 12 |
+| `einheiten.json` | Activities since a given date |
+| `plan.json` | Planned sessions and races of the next 7 days |
+| `analyse.json`, `verlauf.json` | On request: key figures and a curve of ~200 points for selected sessions |
+
+Each file is `{"rows": [...]}`. The column names are German because the dashboard this was built for is; they are listed in `dashboard.py`. What was not measured is `null`. If a source fails, its files keep their previous content and the tool says so.
+
+The files hold **health data in plain text**. Only your user account can read them, they never contain GPS positions, and the tool refuses to write into a Git repository. If you publish a dashboard, Garmin's [brand guidelines](https://developer.garmin.com/brand-guidelines/overview/) ask you to name the device as the source, for example "Garmin Forerunner 265".
+
 ## Keeping your own copy
 
-The server itself stores nothing. Garmin may be the only place that holds your stress and Body Battery history, and access ends when the API key expires. `scripts/archive_garmin.py` keeps a copy of the data behind `get_recovery`, one JSON file per day with everything Garmin sends:
+Garmin may be the only place that holds your stress and Body Battery history, and access ends when the API key expires. `scripts/archive_garmin.py` keeps a copy of the data behind `get_recovery`, one JSON file per day with everything Garmin sends:
 
 ```bash
 uv run --env-file .env scripts/archive_garmin.py
@@ -350,7 +380,7 @@ For your complete history including activity files, request an export from [Garm
 
 ## Design notes
 
-**Streams are downsampled.** A three hour trail run is over 10,000 samples per stream. The tool returns min, max and mean computed from the raw data, plus a series block-averaged to roughly 200 points. The shape is what informs coaching; every individual sample just burns context.
+**Streams are downsampled.** A three hour trail run is over 10,000 samples per stream. The tool returns min, max and mean computed from the raw data, plus a series block-averaged to roughly 200 points. The shape is what informs coaching; every individual sample just burns context. Questions that need every sample, such as the mean heart rate of the descent, are answered in code by `analyze_activity`.
 
 **Fields are filtered.** A raw activity payload carries 200+ fields, most of them cycling power metrics. The tools return a curated subset. If you need something that is missing, add it to `_ACTIVITY_FIELDS` in `server.py`.
 
@@ -360,7 +390,7 @@ For your complete history including activity files, request an export from [Garm
 
 **Long ranges are split.** Garmin limits the days per request and answers longer ranges with an unexplained HTTP 400. `garmin_client.py` splits them, using limits measured with `scripts/probe_garmin.py`. That script prints field names, types and counts instead of values, so its output can be shared in an issue after a quick look.
 
-**Transport is separate from logic.** `client.py` and `garmin_client.py` have no MCP dependency. Moving this to an HTTP/SSE server — say, on a Raspberry Pi so a webhook can react to every upload — means replacing `server.py` only.
+**Transport is separate from logic.** Only `server.py` depends on MCP. Moving this to an HTTP/SSE server — say, on a Raspberry Pi so a webhook can react to every upload — means replacing `server.py` only.
 
 **Why not run it on a Pi today?** A stdio server is launched as a subprocess by the client, so it must live on the same machine. Remote hosting means HTTP transport, an auth layer, and TLS, for no benefit while the client only runs on your desktop anyway.
 

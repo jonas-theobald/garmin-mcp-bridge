@@ -157,14 +157,14 @@ def test_since_fills_gaps_in_old_days(run, garmin, tmp_path):
 
 def test_interrupted_write_keeps_the_old_file(archive, tmp_path, monkeypatch):
     path = tmp_path / "2026" / "2026-06-01.json"
-    archive.write_day(path, {"date": "2026-06-01"})
+    archive.write_json(path, {"date": "2026-06-01"})
 
     def interrupt(*args, **kwargs):
         raise KeyboardInterrupt
 
     monkeypatch.setattr(archive.json, "dump", interrupt)
     with pytest.raises(KeyboardInterrupt):
-        archive.write_day(path, {"date": "broken"})
+        archive.write_json(path, {"date": "broken"})
     assert [p.name for p in path.parent.iterdir()] == [path.name]
     assert _day(tmp_path, "2026-06-01") == {"date": "2026-06-01"}
 

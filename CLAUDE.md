@@ -23,7 +23,10 @@ unchanged.
 garmin_mcp_bridge/
   client.py         Intervals.icu REST client. NO MCP dependency — keep it that way.
   garmin_client.py  Garmin Personal API client. Same rule.
-  server.py         FastMCP tool definitions, stdio transport. Thin layer over both.
+  analysis.py       Calculations on the per-second streams of an activity.
+  dashboard.py      Rows of the dashboard files. Column names are an interface.
+  local_files.py    Atomic, owner-only writes; detects Git repositories.
+  server.py         FastMCP tool definitions, stdio transport. Thin layer over the rest.
 tests/              Offline unit tests on httpx.MockTransport.
 selftest.py         End-to-end check against the live APIs.
 scripts/            install.sh (macOS/Linux), install.ps1 (Windows),
@@ -34,7 +37,7 @@ scripts/            install.sh (macOS/Linux), install.ps1 (Windows),
 
 The separation is deliberate: the clients must stay transport-agnostic so the
 server can later be moved to HTTP/SSE (e.g. on a Raspberry Pi reacting to
-webhooks) by replacing `server.py` alone. Do not import `mcp` in either client.
+webhooks) by replacing `server.py` alone. Do not import `mcp` anywhere else.
 
 Both installers embed the same Python block that merges the server entry into the
 client config. Change both; `tests/test_installers.py` runs each of them.
@@ -104,10 +107,13 @@ regression guard for the `workout_doc` constraint above.
 
 ## Context discipline
 
-Tool responses go into a model's context window. Two rules follow:
+Tool responses go into a model's context window. The rules that follow:
 
 - Streams are downsampled to ~200 points, with min/max/mean computed from the
-  raw data first. A long activity is 10,000+ samples per stream.
+  raw data first. A long activity is 10,000+ samples per stream. Anything that
+  needs all of them belongs in `analysis.py`, not in the model's head.
+- `export_dashboard_data` writes measurements to files and returns only counts,
+  periods and totals.
 - Activity payloads are filtered through `_ACTIVITY_FIELDS` in `server.py`.
   The raw API returns 200+ fields, mostly cycling power metrics. Add fields
   there when needed rather than returning everything. The Garmin tools use the

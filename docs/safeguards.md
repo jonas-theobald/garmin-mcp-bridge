@@ -9,6 +9,9 @@ that a row names, run that check. If you find a new way to break things, add a r
 | A tool loses a parameter or a key that a scheduled task relies on | `test_tool_contract.py` compares signatures and complete results | every PR |
 | A key, token or health value ends up in the repo or in shared output | `test_repository.py` scans all files, `test_garmin_client.py` checks error messages, `test_probe_garmin.py` checks the probe; GitHub push protection for known key formats | every PR; every push |
 | Missing data is reported as 0, or a real 0 disappears | `test_garmin_tools.py` | every PR |
+| Section means, pauses or climbs of a session are wrong | `test_analysis.py` recalculates made-up activities whose results are known | every PR |
+| A dashboard shows invented zeros, a wrong unit or an empty chart after a renamed column | `test_dashboard.py` compares complete rows | every PR |
+| A failing source empties a dashboard file, or old data passes for new | the file is kept and named under `failed`; `test_dashboard.py` | every export; every PR |
 | `compare_to_baseline` calls a normal week unusual, or judges by too few values | `test_baseline.py` | every PR |
 | Garmin renames a field, which then silently disappears | `get_recovery` adds a warning after a week without a value; `selftest.py` reports `WARN garmin field names` | every call; before a release |
 | Garmin changes a limit, the token format or an endpoint | `selftest.py`, then `scripts/probe_garmin.py` for details | before a release, or when a tool reports errors |
@@ -17,7 +20,8 @@ that a row names, run that check. If you find a new way to break things, add a r
 | Garmin is down or the key is missing | `test_garmin_tools.py`: Intervals.icu tools and the other sources keep working | every PR |
 | The local archive loses or overwrites good data | `test_archive_garmin.py`: old days are frozen, a record is never replaced by an emptier one, writes are atomic | every PR |
 | The local archive stops without anyone noticing | a failed scheduled run shows a notification; `test_archive_garmin.py` | every run |
-| The local archive is committed | the script refuses folders inside a Git repository | every run |
+| The local archive or the dashboard export is committed | both refuse folders inside a Git repository; `test_archive_garmin.py`, `test_dashboard.py` | every run; every PR |
+| GPS positions end up in an export or an evaluation | neither requests them; `test_analysis.py` and `test_dashboard.py` check requests and files | every PR |
 | Re-running an installer damages the client config | `test_installers.py`, plus a syntax check of both scripts in CI | every PR |
 | It only works on the maintainer's machine | CI on Linux and Windows, oldest and newest supported Python | every PR |
 | A new release of a dependency breaks the server | `uv.lock` pins versions for users; a weekly CI run tests the newest ones | weekly |

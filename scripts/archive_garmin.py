@@ -40,7 +40,6 @@ import plistlib
 import shutil
 import subprocess
 import sys
-import tempfile
 from collections.abc import Iterator
 from datetime import date, timedelta
 from pathlib import Path
@@ -48,6 +47,7 @@ from typing import Any
 
 from garmin_mcp_bridge.client import IntervalsClient, IntervalsError
 from garmin_mcp_bridge.garmin_client import GarminAuthError, GarminError, GarminPersonalClient
+from garmin_mcp_bridge.local_files import enclosing_git_repository, write_json
 from garmin_mcp_bridge.server import activity_sync
 
 # Section in the day file -> client method.
@@ -71,12 +71,12 @@ class ArchiveError(RuntimeError):
 
 
 def check_location(root: Path) -> None:
-    for folder in (root, *root.parents):
-        if (folder / ".git").exists():
-            raise ArchiveError(
-                f"{root} is inside the Git repository {folder}. Health data must not end "
-                "up in a commit; choose another folder with --dir."
-            )
+    repository = enclosing_git_repository(root)
+    if repository:
+        raise ArchiveError(
+            f"{root} is inside the Git repository {repository}. Health data must not end "
+            "up in a commit; choose another folder with --dir."
+        )
 
 
 def day_files(root: Path) -> list[Path]:
@@ -93,20 +93,6 @@ def read_day(path: Path) -> dict:
     if not isinstance(content, dict):
         raise ArchiveError(f"{path} is damaged. Restore it from a backup or move it away.")
     return content
-
-
-def write_day(path: Path, content: dict) -> None:
-    """Write atomically, so an interrupted run leaves the old file intact."""
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    # mkstemp creates the file readable by the owner only.
-    handle, temporary = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
-    try:
-        with os.fdopen(handle, "w", encoding="utf-8") as stream:
-            json.dump(content, stream, indent=1, sort_keys=True, ensure_ascii=False)
-        os.replace(temporary, path)
-    except BaseException:
-        os.unlink(temporary)
-        raise
 
 
 def count_values(value: Any) -> int:
@@ -128,7 +114,7 @@ def store(root: Path, source: str, record: dict, frozen_before: date) -> str:
         day < frozen_before or old == record or count_values(record) < count_values(old)
     ):
         return "kept"
-    write_day(path, {**content, "date": day.isoformat(), source: record})
+    write_json(path, {**content, "date": day.isoformat(), source: record}, sort_keys=True)
     return "new" if old is None else "updated"
 
 
