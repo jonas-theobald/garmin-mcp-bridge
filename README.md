@@ -20,7 +20,7 @@ The server is free, runs locally and stores nothing. Your data stays with Garmin
 
 ## What you get
 
-Eleven tools your MCP client can call. Nine use Intervals.icu:
+Twelve tools your MCP client can call. Ten use Intervals.icu:
 
 | Tool | What it does |
 |---|---|
@@ -30,6 +30,7 @@ Eleven tools your MCP client can call. Nine use Intervals.icu:
 | `get_activity` | One session in detail, including detected intervals |
 | `get_activity_streams` | Time series (HR, altitude, pace, gradient, cadence), downsampled |
 | `get_wellness` | HRV, resting HR, sleep, weight, CTL/ATL, plus computed baselines |
+| `compare_to_baseline` | HRV, resting HR and sleep of the last 7 days against your own normal range from the 60 days before |
 | `list_planned_workouts` | Calendar: planned sessions, notes, races |
 | `create_planned_workout` | Create a structured workout → syncs to your watch |
 | `delete_planned_workout` | Remove a calendar entry |
@@ -183,6 +184,7 @@ PASS  list activities (30d)               12 activities, newest: Run 2026-01-15T
 PASS  activity detail + intervals         Easy run — 5 intervals
 PASS  activity streams                    streams: {'heartrate': 3600, 'altitude': 3600}
 PASS  wellness (HRV/sleep/RHR)            31 days, 30 with HRV
+PASS  comparison with baseline            4 of 4 metrics have enough data
 PASS  calendar events                     0 planned events in next 30d
 SKIP  garmin personal api                 optional, GARMIN_PERSONAL_API_KEY not set
 PASS  create + delete planned workout     created+deleted, 3 steps parsed
@@ -351,6 +353,8 @@ For your complete history including activity files, request an export from [Garm
 **Streams are downsampled.** A three hour trail run is over 10,000 samples per stream. The tool returns min, max and mean computed from the raw data, plus a series block-averaged to roughly 200 points. The shape is what informs coaching; every individual sample just burns context.
 
 **Fields are filtered.** A raw activity payload carries 200+ fields, most of them cycling power metrics. The tools return a curated subset. If you need something that is missing, add it to `_ACTIVITY_FIELDS` in `server.py`.
+
+**Baselines are calculated, not estimated.** `compare_to_baseline` does the arithmetic in code, because language models are unreliable at averaging long lists. The normal range is the mean of the 60 previous days plus and minus one standard deviation of the daily values. It returns a direction per metric and no combined readiness score, which would suggest a precision that is not there.
 
 **Missing is not zero.** Garmin leaves out what it did not measure. The recovery tools do the same and never fill a gap with 0, which would distort every average. The one exception is a stress level with 0 minutes, which Garmin also leaves out: it is returned as 0 if the day's other durations add up exactly to its total.
 

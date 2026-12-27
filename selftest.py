@@ -25,6 +25,7 @@ from garmin_mcp_bridge.server import (
     _RECOVERY_HRV_FIELDS,
     _RECOVERY_SLEEP_FIELDS,
     activity_sync,
+    compare_to_baseline,
     never_reported,
     with_zero_stress,
 )
@@ -173,6 +174,11 @@ def main() -> int:
         with_hrv = sum(1 for r in records if r.get("hrv") is not None)
         return f"{len(records)} days, {with_hrv} with HRV"
 
+    def _baseline():
+        metrics = compare_to_baseline()["metrics"]
+        enough = [m for m in metrics.values() if m["status"] != "not_enough_data"]
+        return f"{len(enough)} of {len(metrics)} metrics have enough data"
+
     def _events():
         events = api.list_events(today_str, (today + timedelta(days=30)).isoformat())
         return f"{len(events)} planned events in next 30d"
@@ -183,6 +189,7 @@ def main() -> int:
     check("activity detail + intervals", _detail)
     check("activity streams", _streams)
     check("wellness (HRV/sleep/RHR)", _wellness)
+    check("comparison with baseline", _baseline)
     check("calendar events", _events)
     check_garmin(api, month_ago, today_str)
 
